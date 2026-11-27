@@ -1,0 +1,98 @@
+import { it, expect } from 'vitest';
+import app from '../../src/hono/webs';
+import { fixture, env } from '../fixture';
+import feedMigration from '../../migrations/0001_unified_feed.sql?raw';
+import { encodeSourceRef } from '../../../shared/unified-mail/index.mjs';
+
+const origin = 'https://mail.example.test';
+const invite = 'tenant-test-invite';
+const password = 'test-only-password';
+
+function request(path, { method = 'GET', body, headers = {} } = {}) {
+  return app.request(origin + path, {
+    method, headers: { Origin: origin, 'Content-Type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }, env);
+}
+
+it('joins invitation and cookie login to a real sync service for five isolated tenants and 50 synthetic accounts', async () => {
+  await fixture();
+  await env.db.exec(feedMigration.replace(/^--.*$/gm, ''));
+  env.MAIL_SYNC_URL = 'https://tenant-fixture.example.test';
+  env.MAIL_SYNC = { fetch: signed => {
+    const url = new URL(signed.url);
+    return fetch(new Request(`http://127.0.0.1:${env.TEST_SYNC_PORT}${url.pathname}${url.search}`, signed));
+  } };
+  await env.db.prepare("INSERT INTO reg_key(code,count,role_id,expire_time) VALUES(?,5,1,'2099-01-01 00:00:00')").bind(invite).run();
+  const register = (email, code) => request('/register', { method: 'POST', body: { email, password, code } });
+  expect((await (await register('without-invite@example.test')).json()).code).not.toBe(200);
+
+  const sessions = [];
+  for (let id = 3; id <= 7; id++) {
+    const email = `tenant-${id}@example.test`;
+    expect((await (await register(email, invite)).json()).code).toBe(200);
+    const login = await (await request('/login', { method: 'POST', body: { email, password } })).json();
+    expect(login.code).toBe(200);
+    const exchanged = await request('/session/exchange', { method: 'POST', headers: { Authorization: `Bearer ${login.data.token}` } });
+    const cookie = exchanged.headers.get('Set-Cookie');
+    expect(cookie).toMatch(/^__Host-cloud-mail=/);
+    expect(cookie).toMatch(/; Secure/i);
+    expect(cookie).toMatch(/; HttpOnly/i);
+    const headers = { Cookie: cookie.split(';')[0], 'X-CSRF-Token': (await exchanged.json()).data.csrfToken };
+    expect((await (await request('/session', { headers })).json()).data.userId).toBe(id);
+    sessions.push({ id, headers });
+    const alias = await env.db.prepare('SELECT account_id FROM account WHERE user_id=?').bind(id).first();
+    await env.db.prepare('INSERT INTO email(user_id,account_id,subject,text,create_time) VALUES(?,?,?,?,?)')
+      .bind(id, alias.account_id, `Local mail ${id}`, `Synthetic private body tenant-${id}`, '2026-10-27 09:00:00').run();
+  }
+  expect((await (await register('over-invite@example.test', invite)).json()).code).not.toBe(200);
+  expect((await env.db.prepare('SELECT count FROM reg_key WHERE code=?').bind(invite).first()).count).toBe(0);
+
+  for (const { id, headers } of sessions) {
+    const other = id === 7 ? 3 : id + 1;
+    const address = `tenant-${id}-10@example.test`;
+    const body = { provider: 'imap', address, credentials: {
+      authType: 'password', user: address, password: 'fixture-mailbox-secret',
+      config: {
+        imap: { host: 'imap.example.test', port: 993, secure: true },
+        smtp: { host: 'smtp.example.test', port: 465, secure: true },
+      },
+    } };
+    const wrongCsrf = { ...headers, 'X-CSRF-Token': sessions.find(user => user.id === other).headers['X-CSRF-Token'] };
+    expect((await request('/external/accounts', { method: 'POST', headers: wrongCsrf, body })).status).toBe(403);
+    const created = await request('/external/accounts', { method: 'POST', headers, body });
+    expect(created.status).toBe(201);
+    expect(await created.text()).not.toContain('fixture-mailbox-secret');
+    const accounts = await (await request(`/external/accounts?ownerId=${other}`, { headers: { ...headers, 'X-Owner-Id': String(other) } })).json();
+    expect(accounts.data.accounts).toHaveLength(10);
+    expect(accounts.data.accounts.map(account => account.address).sort()).toEqual(
+      Array.from({ length: 10 }, (_, slot) => `tenant-${id}-${slot + 1}@example.test`).sort(),
+    );
+
+    const search = '/unified/messages?searchField=body&search=tenant-';
+    const feed = await (await request(search + id, { headers })).json();
+    expect(feed.data.incomplete).toBe(false);
+    expect(feed.data.items.map(item => item.subject).sort()).toEqual([`Local mail ${id}`, `Test mail ${id} slot 1`, `Test mail ${id} slot 2`]);
+    expect((await (await request(search + other, { headers })).json()).data.items).toEqual([]);
+
+    const sharedRef = encodeSourceRef({ source: 'external', accountId: 'shared-account', id: 'shared-message' });
+    const detail = await (await request('/unified/messages/' + sharedRef, { headers })).json();
+    expect(detail.data.message.text).toBe(`Synthetic private body tenant-${id} slot-1`);
+    const attachment = detail.data.message.attachments[0];
+    const stream = await request(`/unified/messages/${sharedRef}/attachments/${attachment.id}`, { headers });
+    expect(stream.status).toBe(200);
+    expect(await stream.text()).toBe(`test attachment tenant-${id} slot-1`);
+  }
+
+  const [one, two] = sessions;
+  const privateRef = encodeSourceRef({ source: 'external', accountId: `tenant-${one.id}-account-2`, id: 'shared-message' });
+  const path = '/unified/messages/' + privateRef;
+  const owned = await (await request(path, { headers: one.headers })).json();
+  expect((await request(path, { headers: two.headers })).status).toBe(404);
+  expect((await request(path + '/attachments/' + owned.data.message.attachments[0].id, { headers: two.headers })).status).toBe(404);
+  expect((await request(path + '/trash', { method: 'POST', headers: two.headers })).status).toBe(404);
+  expect((await request(path, { headers: one.headers })).status).toBe(200);
+  expect((await request('/logout', { method: 'DELETE', headers: one.headers })).status).toBe(200);
+  expect((await request('/external/accounts', { headers: one.headers })).status).toBe(401);
+  expect((await request('/external/accounts', { headers: two.headers })).status).toBe(200);
+});

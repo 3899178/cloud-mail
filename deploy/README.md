@@ -65,6 +65,10 @@ Check `docker compose ... ps`, `/usr/local/bin/supervisor health`, protected una
 
 Rollout and rollback cooperate on an exclusive `<Caddyfile>.cloud-mail.lock`, released on success or failure. Other configuration operators should honor that same lock. Rollback compares the exact initially observed live Caddy hash immediately before rename and refuses a concurrent edit; it does not reload stale bytes after refusal. A process-killed stale lock needs operator verification that the original operation has stopped before removal. The lifecycle CI smoke seeds two paused tenant accounts, two retained messages/checkpoints, encrypted vault records and nontrivial attachments through the production store, then verifies logical contents/decryption/SHA after helper crash/restart, stop/start and final stop using the exact runtime image. This fixture does not yet demonstrate draining an in-flight business request; that runtime evidence remains pending.
 
+### Multi-tenant web integration
+
+With Worker and sync-service dependencies installed, run `npm run test:tenant-integration` from `mail-worker` under Node 24. The test uses the actual Worker routes, temporary D1 and KV stores, and an authenticated Node sync API listening on loopback with its own SQLite database. It registers and logs in five synthetic users, verifies invitation limits and cookie authorization, and checks mailbox isolation across ten accounts per user. It also checks mixed-source search, message references that collide across tenants, and attachment access. The accounts are synthetic, and the scenario leaves provider connections and the background scheduler inactive. AWS resource acceptance is a separate run.
+
 ### Resource tests on a constrained host
 
 The resource workload is 49 synthetic IMAP accounts and one synthetic Proton account across five tenants, each with 10,000 historical metadata rows. It exercises new mail, flags, moves, source deletion, reconnect, large attachments, concurrent streams, throttling and a full attachment filesystem. It does not establish capacity for every possible provider mix or replace real account acceptance.
