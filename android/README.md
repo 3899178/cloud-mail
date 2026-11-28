@@ -18,3 +18,5 @@ cd android
 调试版本使用单独的安装包 ID。给调试构建加上 `-PcloudMailPreview=true` 可连接 Cloudflare 预览站。
 
 正式签名由已有的发布密钥完成。构建进程从 `CLOUD_MAIL_ANDROID_KEYSTORE`、`CLOUD_MAIL_ANDROID_STORE_PASSWORD`、`CLOUD_MAIL_ANDROID_KEY_ALIAS` 和 `CLOUD_MAIL_ANDROID_KEY_PASSWORD` 读取签名配置。为每次发布传入递增的 `-PcloudMailVersionCode` 和对应的 `-PcloudMailVersionName`。运行 `assembleRelease` 后使用 `apksigner verify --print-certs` 核对发布证书，并为 APK 生成 SHA256。
+
+GitHub 发布工作流只接受 `main` 上明确指定的提交。签名凭据从受保护的 `android-release` 环境读取。工作流核对签名和 APK 元数据，并将安装包和校验值放入 GitHub Release 草稿，待真机验收后发布。

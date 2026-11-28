@@ -1,0 +1,94 @@
+name: Prepare a signed Android release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Reviewed commit on main
+        type: string
+        required: true
+      version:
+        description: Release version (major.minor.patch)
+        type: string
+        required: true
+      version_code:
+        description: Increasing Android version code
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: cloud-mail-android-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == '3899178/cloud-mail' && github.ref == 'refs/heads/main' && inputs.source_sha == github.sha
+    environment: android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+      VERSION_CODE: ${{ inputs.version_code }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify the release inputs
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( VERSION_CODE <= 2100000000 ))
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+      - name: Prepare Android build tooling
+        run: |
+          test -x "$JAVA_HOME_17_X64/bin/java"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0'
+          cd android
+          echo '81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+          ./gradlew --no-daemon testDebugUnitTest lintRelease
+      - name: Sign and verify APK
+        working-directory: android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          CLOUD_MAIL_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          CLOUD_MAIL_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CLOUD_MAIL_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/cloud-mail-signing.XXXXXXXX")"
+          export CLOUD_MAIL_ANDROID_KEYSTORE="$signing_dir/cloud-mail.jks"
+          trap 'rm -f -- "$CLOUD_MAIL_ANDROID_KEYSTORE"; rmdir -- "$signing_dir"' EXIT
+          test -n "$KEYSTORE_B64"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$CLOUD_MAIL_ANDROID_KEYSTORE"
+          test -s "$CLOUD_MAIL_ANDROID_KEYSTORE"
+          unset KEYSTORE_B64
+          ./gradlew --no-daemon assembleRelease "-PcloudMailVersionCode=$VERSION_CODE" "-PcloudMailVersionName=$VERSION"
+          artifact="$RUNNER_TEMP/cloud-mail-$VERSION.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$artifact"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$artifact" > "$RUNNER_TEMP/cloud-mail-cert.txt"
+          expected=b49609c1260be861f4e776f02dfbaaafee86f85c594be1f3c5fbe4353233d585
+          actual="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest: / {print $NF}' "$RUNNER_TEMP/cloud-mail-cert.txt")"
+          [[ "$actual" == "$expected" ]]
+          metadata="$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$artifact")"
+          grep -Fq "package: name='top.m3899178.cloudmail' versionCode='$VERSION_CODE' versionName='$VERSION'" <<< "$metadata"
+          grep -Fxq "sdkVersion:'26'" <<< "$metadata"
+          grep -Fxq "targetSdkVersion:'36'" <<< "$metadata"
+          (cd "$RUNNER_TEMP" && sha256sum "cloud-mail-$VERSION.apk" > "cloud-mail-$VERSION.apk.sha256")
+      - name: Prepare a GitHub draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="android-v$VERSION"
+          gh release create "$tag" "$RUNNER_TEMP/cloud-mail-$VERSION.apk" "$RUNNER_TEMP/cloud-mail-$VERSION.apk.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --draft --title "Cloud Mail Android $VERSION" \
+            --notes 'Android 8 or later. See the APK checksum asset to verify your download.'
