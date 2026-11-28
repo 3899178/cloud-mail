@@ -1,6 +1,7 @@
 package top.m3899178.cloudmail
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -89,12 +90,15 @@ class MainActivity : Activity() {
             }
         })
         if (Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::navigateBack)
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::navigateBack,
+            )
         }
         web.loadUrl("${origin.url}/unified")
         if (DeviceState.binding(this) != null) MailNotificationWorker.schedule(this)
     }
 
+    @SuppressLint("SetJavaScriptEnabled") // The HTTPS Cloud Mail frontend requires JavaScript.
     private fun configureWeb() {
         web.settings.apply {
             javaScriptEnabled = true
@@ -135,8 +139,8 @@ class MainActivity : Activity() {
             }
         }
         web.setDownloadListener { url, _, disposition, mime, _ -> chooseDownload(url, disposition, mime) }
-        bridgeAvailable = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
-        if (bridgeAvailable) {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            bridgeAvailable = true
             WebViewCompat.addWebMessageListener(web, "CloudMailDevice", setOf(origin.url)) { _, message, source, mainFrame, _ ->
                 if (origin.acceptsMessage(source.toString(), mainFrame) && origin.accepts(web.url.orEmpty()) &&
                     message.type == WebMessageCompat.TYPE_STRING
@@ -292,8 +296,11 @@ class MainActivity : Activity() {
         }
     }
 
-    @Deprecated("Back navigation also supports Android 8")
-    override fun onBackPressed() = navigateBack()
+    @SuppressLint("GestureBackNavigation") // API 33+ uses the platform dispatcher registered in onCreate.
+    @Deprecated("Fallback for Android 8 through Android 12")
+    override fun onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33) navigateBack()
+    }
 
     private fun navigateBack() {
         if (web.canGoBack()) web.goBack() else finish()
