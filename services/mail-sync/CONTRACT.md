@@ -60,7 +60,9 @@ All repository methods below are **synchronous** except attachment `put/read`. O
 
 - `devices.issue(owner,{label,ttlMs=30days}) -> {...Device,token}`. Label <=128 bytes; TTL 1,000ms..90days. The opaque random 256-bit token is returned **once**. Only its SHA-256 hash is persisted.
 - `devices.list(owner) -> Device[]`; `devices.revoke(owner,id) -> undefined`.
-- `devices.authenticate(token) -> {ownerId,...Device}` throws `UNAUTHORIZED` for malformed/expired/revoked tokens. Fixed scopes are `['notifications']`; this token cannot authenticate mail routes. Future endpoints must enforce its narrow scope. Raw token belongs in Android Keystore/private transport, never localStorage/logs/APK exports.
+- `devices.authenticate(token) -> {ownerId,...Device}` throws `UNAUTHORIZED` for malformed, expired or revoked tokens. The only scope is `notifications`. Device credentials use private transport and storage protected by Android Keystore.
+- `devices.beginEnrollment(owner,{label,challenge,sessionHash}) -> {code,expiresAt}` prepares a five-minute PKCE S256 grant. The database stores the code hash and the hash of the originating web session. `devices.exchangeEnrollment(owner,{code,verifier}) -> {...Device,token,cursor}` consumes a matching grant and issues the device credential in one transaction.
+- `devices.notifications(owner,token,cursor) -> {sessionHash,unread,cursor}` verifies the credential and counts unread messages that completed import after the supplied cursor and the binding baseline. The Worker checks the originating web session and returns the combined Cloud Mail and external counts to Android.
 - `assertions.consume(owner,nonce,expiresAt) -> boolean` performs atomic SQLite insert-or-conflict and removes expired nonces. Used by the verifier only after cryptographic validation; persists across process/app restarts.
 
 `Device = {id,label,createdAt,expiresAt,revokedAt,scopes:['notifications']}`.
@@ -86,12 +88,22 @@ All repository methods below are **synchronous** except attachment `put/read`. O
 | GET `/v1/messages/:ref` | `{message:MessageDetail}` |
 | GET `/v1/operations/:id` | `{operation:Operation}` |
 | GET `/v1/devices` | `{devices:Device[]}` |
+| POST `/v1/devices/enrollments` | `{code,expiresAt}` |
+| POST `/v1/devices/exchange` | `{device}` |
+| POST `/v1/devices/notifications` | `{sessionHash,unread,cursor}` for the trusted gateway |
+| DELETE `/v1/devices/:id` | `{revoked:true}` |
 
-These internal upstream routes are **not** the public Worker `/api/external`, `/api/unified`, `/api/devices` routes. Task 4 composes public routes with existing authentication. No connection, binding, credential, operation execution, attachment download or device enrollment HTTP route is claimed in Task 1. Unknown methods/routes return a safe 404 after authentication.
+The Worker separately authenticates its public `/api/external`, `/api/unified` and `/api/devices` routes. Unknown upstream methods and routes return a safe 404 after authentication.
 
 All HTTP errors: `{error:{code}}`, never exception stacks or raw provider errors. `UNAUTHORIZED`=401; `NOT_FOUND`=404; `INVALID_INPUT|INVALID_REF|INVALID_CURSOR`=400; `CONFLICT|INVALID_TRANSITION`=409; `PAYLOAD_TOO_LARGE`=413; `BUSY`=503; unexpected internal errors=`INTERNAL_ERROR`=500. No request/credential logging middleware is installed.
 
 `createWorkLimits({maxQueued=50}={}) -> {parse,reconnect}` from `src/core/limits.mjs`; each accepts `asyncTask -> Promise<result>`. Parsing concurrency is **1**, reconnect concurrency **2**. Each queue admits at most maxQueued waiting tasks (0..1000); overflow rejects `BUSY`, and errors release capacity. Adapters must share one limits instance across all their accounts; constructing a queue per account defeats the aggregate concurrency budget.
+
+### Android gateway
+
+The signed-in web page sends `POST /api/devices/enrollments` with `{label,challenge}`, its session cookie and CSRF header. It hands the response data `{code,expiresAt}` to the originating app. The native app sends `{code,verifier}` to `POST /api/devices/exchange` and stores the returned `{id,token,expiresAt,cursor}` privately.
+
+The background worker sends `POST /api/devices/notifications` with a device Bearer token and `{cursor}`. On success it receives `{unread,cursor}` and saves the next cursor after handling the notification. The cursor carries independent positions for Cloud Mail and external mail. An HTTP 401 ends polling for that binding. Temporary failures leave the previous cursor available for retry. The signed-in web page uses `GET /api/devices` and `DELETE /api/devices/:id` to manage its own devices.
 
 ## Task 2 provider/synchronization additions
 

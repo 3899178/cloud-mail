@@ -26,7 +26,7 @@ app.onError((err, c) => {
     if (safePath(c.req.path) || err.code === 'CSRF_REJECTED') {
         const code = safeStatuses[err.code] ? err.code : (err.code === 401 ? 'UNAUTHORIZED' : 'REQUEST_FAILED');
         const status = safeStatuses[code] || 400;
-        const legacy = !['/session', '/external/', '/unified/'].some(prefix => c.req.path.startsWith(prefix));
+        const legacy = !['/session', '/external/', '/unified/', '/devices'].some(prefix => c.req.path.startsWith(prefix));
         return c.json({ code: status, message: code, error: { code } }, legacy ? 200 : status);
     }
 

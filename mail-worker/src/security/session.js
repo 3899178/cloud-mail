@@ -4,6 +4,7 @@ import constant from '../const/constant';
 import { fail } from '../../../shared/unified-mail/index.mjs';
 export const SESSION_COOKIE = '__Host-cloud-mail';
 export const callbackPaths = new Set(['/external/oauth/google/callback', '/external/oauth/microsoft/callback']);
+export const nativeDevicePaths = new Set(['/devices/exchange', '/devices/notifications']);
 export function requestToken(c) {
   const authorization = c.req.header('Authorization');
   if (authorization !== undefined) return authorization.replace(/^Bearer\s+/i, '');
@@ -17,7 +18,7 @@ export function sameOrigin(c, required = false) {
   }
 }
 export function safePath(path) {
-  return ['/external/', '/unified/', '/session'].some(p => path.startsWith(p)) || ['/login', '/register', '/logout', '/public/addUser', '/user/add'].includes(path) || path.startsWith('/oauth/');
+  return ['/external/', '/unified/', '/session', '/devices/'].some(p => path.startsWith(p)) || ['/devices', '/login', '/register', '/logout', '/public/addUser', '/user/add'].includes(path) || path.startsWith('/oauth/');
 }
 export async function enforceCookieWrite(c, claims) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) || c.req.header('Authorization') !== undefined) return;

@@ -27,3 +27,5 @@ import '../api/session-api';
 import '../api/external-api';
 
 import '../api/unified-api';
+
+import '../api/devices-api';

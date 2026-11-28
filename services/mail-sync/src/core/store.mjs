@@ -15,6 +15,7 @@ const messageDto = (r, detail = false) => ({ ref: r.ref, accountId: r.account_id
 const operationDto = r => ({ id: r.id, accountId: r.account_id, ref: r.ref, kind: r.kind, state: r.state, errorCode: r.error_code, createdAt: r.created_at, updatedAt: r.updated_at });
 const deviceDto = r => ({ id: r.id, label: r.label, createdAt: r.created_at, expiresAt: r.expires_at, revokedAt: r.revoked_at, scopes: ['notifications'] });
 const hash = token => createHash('sha256').update(token).digest('hex');
+const DEVICE_ENROLLMENT_TTL = 5 * 60_000;
 
 export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
   if (typeof dbPath !== 'string' || typeof dataDir !== 'string' || typeof clock !== 'function') fail('INVALID_INPUT');
@@ -158,12 +159,72 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       return operationDto(operationRow(who, id));
     },
   };
+  function issueDevice(who, { label, ttlMs = 30 * 86400000 }) {
+    owner(who); text(label, 128); integer(ttlMs, 1000, 90 * 86400000);
+    const id = randomUUID();
+    const token = randomBytes(32).toString('base64url');
+    const now = clock();
+    const expiresAt = now + ttlMs;
+    run('INSERT INTO devices VALUES(?,?,?,?,?,?,?)', who, id, label, hash(token), now, expiresAt, null);
+    return { id, label, createdAt: now, expiresAt, revokedAt: null, scopes: ['notifications'], token };
+  }
+  function notificationSession(who, token) {
+    owner(who);
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) fail('UNAUTHORIZED');
+    const row = get(`SELECT session_hash,initial_cursor FROM devices d JOIN device_sessions s
+      ON d.owner_id=s.owner_id AND d.id=s.device_id
+      WHERE d.owner_id=? AND d.token_hash=? AND d.revoked_at IS NULL AND d.expires_at>?`, who, hash(token), clock());
+    if (!row) fail('UNAUTHORIZED');
+    return row;
+  }
   const devices = {
-    issue(who, { label, ttlMs = 30 * 86400000 }) {
-      owner(who); text(label, 128); integer(ttlMs, 1000, 90 * 86400000);
-      const id = randomUUID(); const token = randomBytes(32).toString('base64url'); const now = clock();
-      run('INSERT INTO devices VALUES(?,?,?,?,?,?,?)', who, id, label, hash(token), now, now + ttlMs, null);
-      return { ...deviceDto(get('SELECT * FROM devices WHERE owner_id=? AND id=?', who, id)), token };
+    issue: issueDevice,
+    beginEnrollment(who, { label, challenge, sessionHash }) {
+      owner(who);
+      text(label, 128);
+      if (typeof challenge !== 'string' || challenge.length !== 43 ||
+          Buffer.from(challenge, 'base64url').toString('base64url') !== challenge ||
+          typeof sessionHash !== 'string' || sessionHash.length !== 64 || !/^[0-9a-f]+$/.test(sessionHash)) {
+        fail('INVALID_INPUT');
+      }
+      const code = randomBytes(32).toString('base64url');
+      const now = clock();
+      const expiresAt = now + DEVICE_ENROLLMENT_TTL;
+      transaction(() => {
+        run('DELETE FROM device_enrollments WHERE expires_at<=?', now);
+        run('INSERT INTO device_enrollments VALUES(?,?,?,?,?,?)', hash(code), who, label, challenge, sessionHash, expiresAt);
+      });
+      return { code, expiresAt };
+    },
+    exchangeEnrollment(who, { code, verifier }) {
+      owner(who);
+      if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(code) ||
+          typeof verifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) {
+        fail('UNAUTHORIZED');
+      }
+      const challenge = createHash('sha256').update(verifier).digest('base64url');
+      return transaction(() => {
+        // An invalid verifier leaves the enrollment available to the originating app.
+        const enrollment = get(`DELETE FROM device_enrollments
+          WHERE owner_id=? AND code_hash=? AND challenge=? AND expires_at>?
+          RETURNING label,session_hash`, who, hash(code), challenge, clock());
+        if (!enrollment) fail('UNAUTHORIZED');
+        const device = issueDevice(who, { label: enrollment.label });
+        const { cursor } = get('SELECT COALESCE(MAX(seq),0) AS cursor FROM notification_arrivals WHERE owner_id=?', who);
+        run('INSERT INTO device_sessions VALUES(?,?,?,?)', who, device.id, enrollment.session_hash, cursor);
+        return { ...device, cursor };
+      });
+    },
+    notifications(who, token, cursor) {
+      integer(cursor);
+      const binding = notificationSession(who, token);
+      const after = Math.max(cursor, binding.initial_cursor);
+      const result = get(`SELECT COALESCE(MAX(a.seq),?) AS cursor,
+          COUNT(CASE WHEN m.unread=1 AND r.ref IS NOT NULL THEN 1 END) AS unread
+        FROM notification_arrivals a JOIN messages m ON a.owner_id=m.owner_id AND a.ref=m.ref
+        LEFT JOIN message_ready r ON a.owner_id=r.owner_id AND a.ref=r.ref
+        WHERE a.owner_id=? AND a.seq>?`, after, who, after);
+      return { sessionHash: binding.session_hash, ...result };
     },
     list(who) { owner(who); return all('SELECT * FROM devices WHERE owner_id=? ORDER BY created_at,id', who).map(deviceDto); },
     revoke(who, id) {

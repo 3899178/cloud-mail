@@ -3,6 +3,7 @@ import { MailError, fail, verifyGatewayAssertion } from '../../../shared/unified
 import { createWorkLimits } from './core/limits.mjs';
 import { createMailService } from './sync/service.mjs';
 import { mountMailRoutes } from './routes/mail.mjs';
+import { mountDeviceRoutes } from './routes/devices.mjs';
 
 const statuses = { UNAUTHORIZED: 401, NOT_FOUND: 404, CONFLICT: 409, INVALID_TRANSITION: 409, BUSY: 503, PAYLOAD_TOO_LARGE: 413, INVALID_REF: 400, INVALID_CURSOR: 400, INVALID_INPUT: 400, AUTH_REQUIRED: 401, PROVIDER_UNAVAILABLE: 503, SYNC_FAILED: 502, RATE_LIMITED: 429, RESYNC_REQUIRED: 409, INCOMPLETE_SWEEP: 409, STORAGE_FULL:507, UPLOAD_EXPIRED:410, UPLOAD_CORRUPT:400 };
 async function boundedBody(request, deadline) {
@@ -68,7 +69,7 @@ export function createSyncApp({ store, gatewayKey, clock = Date.now, registry, c
   });
   app.get('/v1/messages/:ref', c => c.json({ message: store.messages.get(c.get('ownerId'), c.req.param('ref')) }));
   app.get('/v1/operations/:id', c => c.json({ operation: store.operations.get(c.get('ownerId'), c.req.param('id')) }));
-  app.get('/v1/devices', c => c.json({ devices: store.devices.list(c.get('ownerId')) }));
+  mountDeviceRoutes(app, store.devices);
   app.post('/v1/uploads', async c => {
     let input;
     try {

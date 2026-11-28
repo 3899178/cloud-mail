@@ -7,7 +7,7 @@ import userService from '../service/user-service';
 import permService from '../service/perm-service';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
-import { requestToken, enforceCookieWrite, sameOrigin, callbackPaths } from './session';
+import { requestToken, enforceCookieWrite, sameOrigin, callbackPaths, nativeDevicePaths } from './session';
 
 const exclude = [
 	'/login',
@@ -95,6 +95,7 @@ app.use('*', async (c, next) => {
 	const path = c.req.path;
 
 	if (callbackPaths.has(path) && c.req.method === 'GET') return next();
+	if (nativeDevicePaths.has(path) && c.req.method === 'POST') return next();
 	if (['/login', '/register'].includes(path) || path.startsWith('/oauth/')) sameOrigin(c);
 	const index = exclude.findIndex(item => {
 		return path === item || path.startsWith(item + '/');

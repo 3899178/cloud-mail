@@ -32,6 +32,17 @@ CREATE TABLE IF NOT EXISTS devices (
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER,
   PRIMARY KEY(owner_id,id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS device_enrollments (
+  code_hash TEXT PRIMARY KEY, owner_id TEXT NOT NULL, label TEXT NOT NULL,
+  challenge TEXT NOT NULL, session_hash TEXT NOT NULL, expires_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS device_enrollment_expiry ON device_enrollments(expires_at);
+CREATE TABLE IF NOT EXISTS device_sessions (
+  owner_id TEXT NOT NULL, device_id TEXT NOT NULL, session_hash TEXT NOT NULL,
+  initial_cursor INTEGER NOT NULL,
+  PRIMARY KEY(owner_id,device_id),
+  FOREIGN KEY(owner_id,device_id) REFERENCES devices(owner_id,id) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE IF NOT EXISTS assertion_nonces (
   owner_id TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(owner_id,nonce)
 ) STRICT;
@@ -53,6 +64,18 @@ CREATE TABLE IF NOT EXISTS hydration_journal (
 CREATE TABLE IF NOT EXISTS message_ready (
   owner_id TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(owner_id,ref), FOREIGN KEY(owner_id,ref) REFERENCES messages(owner_id,ref) ON DELETE CASCADE
 ) STRICT;
+CREATE TABLE IF NOT EXISTS notification_arrivals (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL, ref TEXT NOT NULL,
+  UNIQUE(owner_id,ref),
+  FOREIGN KEY(owner_id,ref) REFERENCES messages(owner_id,ref) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS notification_owner_seq ON notification_arrivals(owner_id,seq);
+CREATE TRIGGER IF NOT EXISTS notification_message_ready
+AFTER INSERT ON message_ready
+BEGIN
+  INSERT INTO notification_arrivals(owner_id,ref) VALUES(new.owner_id,new.ref)
+  ON CONFLICT(owner_id,ref) DO NOTHING;
+END;
 CREATE TABLE IF NOT EXISTS completed_sweeps (
   owner_id TEXT NOT NULL, account_id TEXT NOT NULL, id TEXT NOT NULL, targets TEXT NOT NULL,
   PRIMARY KEY(owner_id,account_id,id), FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE

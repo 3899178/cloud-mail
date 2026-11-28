@@ -1,6 +1,6 @@
 import { it, expect } from 'vitest';
 import app from '../../src/hono/webs';
-import { fixture, env } from '../fixture';
+import { fixture, auth, env } from '../fixture';
 import feedMigration from '../../migrations/0001_unified_feed.sql?raw';
 import { encodeSourceRef } from '../../../shared/unified-mail/index.mjs';
 
@@ -15,14 +15,18 @@ function request(path, { method = 'GET', body, headers = {} } = {}) {
   }, env);
 }
 
-it('joins invitation and cookie login to a real sync service for five isolated tenants and 50 synthetic accounts', async () => {
-  await fixture();
-  await env.db.exec(feedMigration.replace(/^--.*$/gm, ''));
+function connectSyncFixture() {
   env.MAIL_SYNC_URL = 'https://tenant-fixture.example.test';
   env.MAIL_SYNC = { fetch: signed => {
     const url = new URL(signed.url);
     return fetch(new Request(`http://127.0.0.1:${env.TEST_SYNC_PORT}${url.pathname}${url.search}`, signed));
   } };
+}
+
+it('joins invitation and cookie login to a real sync service for five isolated tenants and 50 synthetic accounts', async () => {
+  await fixture();
+  await env.db.exec(feedMigration.replace(/^--.*$/gm, ''));
+  connectSyncFixture();
   await env.db.prepare("INSERT INTO reg_key(code,count,role_id,expire_time) VALUES(?,5,1,'2099-01-01 00:00:00')").bind(invite).run();
   const register = (email, code) => request('/register', { method: 'POST', body: { email, password, code } });
   expect((await (await register('without-invite@example.test')).json()).code).not.toBe(200);
@@ -95,4 +99,74 @@ it('joins invitation and cookie login to a real sync service for five isolated t
   expect((await request('/logout', { method: 'DELETE', headers: one.headers })).status).toBe(200);
   expect((await request('/external/accounts', { headers: one.headers })).status).toBe(401);
   expect((await request('/external/accounts', { headers: two.headers })).status).toBe(200);
+});
+
+it('binds Android notification access to the owner, device and web session', async () => {
+  await fixture();
+  connectSyncFixture();
+  async function browser(id) {
+    const bearer = `Bearer ${await auth(id)}`;
+    const exchanged = await request('/session/exchange', { method: 'POST', headers: { Authorization: bearer } });
+    const cookie = exchanged.headers.get('Set-Cookie').split(';')[0];
+    return { Cookie: cookie, 'X-CSRF-Token': (await exchanged.json()).data.csrfToken };
+  }
+  const owner = await browser(1);
+  const other = await browser(2);
+  const verifier = '08135aab8bde8c3c16d1f48b746e25452cc785c724f677f409';
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const challenge = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+  const enrollPath = '/devices/enrollments';
+  const exchangePath = '/devices/exchange';
+  const enrollment = { label: 'Honor phone', challenge, ownerId: '2' };
+  await env.db.prepare("INSERT INTO email(user_id,account_id,type,subject) VALUES(1,1,0,'pre-enrollment mail')").run();
+  const enroll = headers => request(enrollPath, { method: 'POST', headers, body: enrollment });
+  expect((await enroll({ Cookie: owner.Cookie })).status).toBe(403);
+  const created = await enroll(owner);
+  expect(created.status).toBe(201);
+  expect(created.headers.get('Cache-Control')).toBe('no-store');
+  const { code } = (await created.json()).data;
+  const exchange = (code, verifier) => request(exchangePath, { method: 'POST', body: { code, verifier } });
+  expect((await exchange(code, 'x'.repeat(43))).status).toBe(401);
+  const exchanged = await exchange(code, verifier);
+  expect(exchanged.status).toBe(201);
+  expect((await exchange(code, verifier)).status).toBe(401);
+  const { id, token, cursor } = (await exchanged.json()).data;
+  const authorization = { Authorization: `Bearer ${token}` };
+  expect((await request('/external/accounts', { headers: authorization })).status).toBe(401);
+  expect((await request('/session', { headers: authorization })).status).toBe(401);
+  expect((await request('/devices/' + id, { method: 'DELETE', headers: other })).status).toBe(404);
+  const list = await (await request('/devices', { headers: owner })).json();
+  expect(list.data.devices.map(device => device.id)).toContain(id);
+  expect(JSON.stringify(list)).not.toContain(token);
+
+  const poll = () => request('/devices/notifications', { method: 'POST', body: { cursor }, headers: authorization });
+  const baseline = await poll();
+  expect(baseline.status).toBe(200);
+  expect((await baseline.json()).data).toEqual({ unread: 0, cursor });
+  expect(cursor.local).toBeGreaterThan(0);
+  const rewound = await request('/devices/notifications', {
+    method: 'POST', body: { cursor: { local: 0, external: 0 } }, headers: authorization,
+  });
+  expect((await rewound.json()).data).toEqual({ unread: 0, cursor });
+  await env.db.prepare("INSERT INTO email(user_id,account_id,type,subject) VALUES(1,1,0,'private mail'),(2,2,0,'another owner'),(1,1,1,'sent mail')").run();
+  const fresh = await poll();
+  expect(fresh.status).toBe(200);
+  const counts = (await fresh.json()).data;
+  expect(Object.keys(counts).sort()).toEqual(['cursor', 'unread']);
+  expect(counts.unread).toBe(1);
+  expect((await (await request('/devices/notifications', {
+    method: 'POST', body: { cursor: counts.cursor }, headers: authorization,
+  })).json()).data.unread).toBe(0);
+  expect((await request('/devices/' + id, { method: 'DELETE', headers: owner })).status).toBe(200);
+  expect((await poll()).status).toBe(401);
+
+  const secondCode = (await (await enroll(owner)).json()).data.code;
+  const second = (await (await exchange(secondCode, verifier)).json()).data;
+  const signedOut = await request('/logout', { method: 'DELETE', headers: owner });
+  expect(signedOut.status).toBe(200);
+  const afterLogout = await request('/devices/notifications', {
+    method: 'POST', body: { cursor: second.cursor }, headers: { Authorization: `Bearer ${second.token}` },
+  });
+  expect(afterLogout.status).toBe(401);
+  expect((await request('/devices', { headers: other })).status).toBe(200);
 });
