@@ -1,0 +1,20 @@
+# Cloud Mail 安卓客户端
+
+使用 Android 8 或更新版本，登录后点击顶部「通知」绑定当前设备。后台每隔约 15 分钟检查一次，系统省电时可能延后。通知显示新邮件数量。需要保存附件时，点击邮件里的原附件并选择保存位置。可在网页「设置」中撤销已绑定的设备。
+
+客户端在 `https://mail.3899178.top` 打开原站。设备绑定、撤销与通知需要站点和 AWS 同步服务提供同一版本的设备接口。绑定凭据保存在 Android Keystore 保护的存储中。
+
+## 构建
+
+使用 JDK 17、Android SDK 平台 36 及 Build Tools 36.0.0。Gradle Wrapper 固定了构建工具版本和下载校验值。运行下列命令构建调试 APK。Windows 可使用 `gradlew.bat`。
+
+```sh
+cd android
+./gradlew testDebugUnitTest lintDebug assembleDebug
+```
+
+连接 Android 设备或启动模拟器后，运行 `./gradlew connectedDebugAndroidTest` 验证设备存储与退出后的状态隔离。
+
+调试版本使用单独的安装包 ID。给调试构建加上 `-PcloudMailPreview=true` 可连接 Cloudflare 预览站。
+
+正式签名由已有的发布密钥完成。构建进程从 `CLOUD_MAIL_ANDROID_KEYSTORE`、`CLOUD_MAIL_ANDROID_STORE_PASSWORD`、`CLOUD_MAIL_ANDROID_KEY_ALIAS` 和 `CLOUD_MAIL_ANDROID_KEY_PASSWORD` 读取签名配置。为每次发布传入递增的 `-PcloudMailVersionCode` 和对应的 `-PcloudMailVersionName`。运行 `assembleRelease` 后使用 `apksigner verify --print-certs` 核对发布证书，并为 APK 生成 SHA256。

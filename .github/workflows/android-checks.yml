@@ -1,0 +1,60 @@
+name: Android checks
+
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-checks.yml'
+  push:
+    branches: [codex/unified-mail]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+        working-directory: android
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare Android 16 SDK and emulator
+        run: |
+          test -x "$JAVA_HOME_17_X64/bin/java"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools' 'emulator' 'system-images;android-36;google_apis;x86_64'
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: Verify wrapper and build APK
+        run: |
+          echo '81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+          ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+      - name: Run Android 16 instrumentation
+        run: |
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          avdmanager create avd --force --name cloud-mail-api36 --package 'system-images;android-36;google_apis;x86_64' <<< no
+          emulator -avd cloud-mail-api36 -no-window -no-snapshot -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/cloud-mail-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 60s adb wait-for-device
+          for attempt in {1..90}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          ./gradlew --no-daemon connectedDebugAndroidTest

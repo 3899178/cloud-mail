@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Cloud Mail</string>
+    <string name="notification_channel">新邮件</string>
+    <string name="notification_settings">通知</string>
+    <string name="new_mail_count">收到 %1$d 封新邮件</string>
+    <string name="bind_failed">设备绑定失败，请稍后重试</string>
+    <string name="notifications_enabled">新邮件通知已启用</string>
+    <string name="notifications_denied">请在系统设置中开启通知权限</string>
+    <string name="notifications_unavailable">当前 WebView 不支持设备绑定，请更新系统 WebView</string>
+    <string name="login_first">请先登录 Cloud Mail</string>
+    <string name="download_complete">附件已保存</string>
+    <string name="download_failed">附件下载失败</string>
+</resources>

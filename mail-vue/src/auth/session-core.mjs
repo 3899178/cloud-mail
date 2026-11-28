@@ -7,7 +7,8 @@ function staleSession() {
 export function createSession({
   storage,
   fetcher,
-  base
+  base,
+  onInvalidated
 }) {
   let controller = new AbortController();
   const state = {
@@ -31,12 +32,14 @@ export function createSession({
       this.authenticated = false;
       this.csrfToken = null;
       storage.removeItem('token');
+      onInvalidated?.();
       this.onReset?.();
     },
     async adopt(token) {
       const lease = this.advance();
       this.authenticated = false;
       this.csrfToken = null;
+      onInvalidated?.();
       this.onReset?.();
       try {
         const response = await fetcher(base.replace(/\/$/, '') + '/session/exchange', {
@@ -72,6 +75,7 @@ export function createSession({
         lease.assertCurrent();
         this.authenticated = response.ok && result.code === 200;
         this.csrfToken = this.authenticated ? result.data.csrfToken : null;
+        if (response.status === 401) onInvalidated?.();
       } catch (error) {
         lease.assertCurrent();
         throw error;
