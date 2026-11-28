@@ -48,7 +48,7 @@ jobs:
           test -c /dev/kvm
           sudo chown "$(id -u)" /dev/kvm
           avdmanager create avd --force --name cloud-mail-api36 --package 'system-images;android-36;google_apis;x86_64' <<< no
-          emulator -avd cloud-mail-api36 -no-window -no-snapshot -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/cloud-mail-emulator.log" 2>&1 &
+          emulator -avd cloud-mail-api36 -no-window -no-snapshot -no-audio -no-boot-anim -accel on -gpu swiftshader > "$RUNNER_TEMP/cloud-mail-emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
           timeout 60s adb wait-for-device
