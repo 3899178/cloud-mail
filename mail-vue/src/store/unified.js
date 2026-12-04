@@ -45,11 +45,17 @@ export const useUnifiedStore = defineStore('unified', {
       const query={source:this.selection.source,limit:50}
       if(this.search.text){query.search=this.search.text;query.searchField=this.search.field}
       if(this.selection.accountId!==null)query.accountId=this.selection.accountId
-      if(append)query.cursor=this.nextCursor
       this.loading=true; this.error=''
       try {
-        let data=await request('/unified/messages',{query,signal:lease.signal})
+        const firstQuery=append?{...query,cursor:this.nextCursor}:query
+        let data=await request('/unified/messages',{query:firstQuery,signal:lease.signal})
         lease.assertCurrent(); if(generation!==this.listGeneration)return
+        const keepPreviousPages=append&&!data.incomplete&&!data.resetRequired
+        if(append&&!keepPreviousPages) {
+          // An old mixed-source cursor can skip newer local matches during an outage.
+          data=await request('/unified/messages',{query,signal:lease.signal})
+          lease.assertCurrent();if(generation!==this.listGeneration)return
+        }
         let fresh=[...data.items]
         const cursors=new Set()
         // Refresh the whole visible range from a new head. Keeping complete
@@ -70,11 +76,11 @@ export const useUnifiedStore = defineStore('unified', {
           if(!data.items.length && data.nextCursor)throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
           fresh.push(...data.items)
         }
-        const rows=append&&!data.resetRequired?[...this.items,...fresh]:fresh
+        const rows=keepPreviousPages?[...this.items,...fresh]:fresh
         this.items=[...new Map(rows.map(m=>[m.ref,m])).values()]
         this.incomplete=!!data.incomplete; this.resetRequired=!!data.resetRequired
         this.sources=data.sources; this.nextCursor=data.resetRequired?null:data.nextCursor
-        if(this.detail && !append) {
+        if(this.detail && !keepPreviousPages) {
           const row=this.items.find(m=>m.ref===this.detail.ref)
           if(row)this.detail={...this.detail,...row}
           if(!row || this.detailError)await this.revalidateDetail(lease,generation)

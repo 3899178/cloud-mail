@@ -73,6 +73,29 @@ describe('server-backed unified search',()=>{
     expect(s.items).toHaveLength(100);expect(s.nextCursor).toBe('100')
     expect(api.request.mock.calls.every(([,options])=>options.query.search==='needle'&&options.query.searchField==='all')).toBe(true)
   })
+  it('restarts a search from the newest matching local mail if the external source drops during append',async()=>{
+    const s=storeOnly()
+    const localHead={...message('local-head','cloud-mail'),receivedAt:30}
+    const external={...message('external-head'),receivedAt:20}
+    const localTail=message('local-tail','cloud-mail')
+    s.setSearch('收据','body')
+    api.request.mockResolvedValueOnce({...page([localHead,external]),nextCursor:'mixed-page'})
+    await s.load()
+    api.request.mockImplementation(async(path,{query})=>({
+      ...page(query.cursor?[localTail]:[localHead,localTail]),
+      incomplete:true,resetRequired:true,sources:{local:'ready',external:'unavailable'}
+    }))
+
+    await s.load({append:true})
+
+    expect(s.items.map(row=>row.ref)).toEqual(['local-head','local-tail'])
+    expect(s.nextCursor).toBeNull()
+    expect(s.incomplete).toBe(true)
+    expect(api.request.mock.calls.slice(1).map(([,options])=>options.query)).toEqual([
+      {source:'all',limit:50,search:'收据',searchField:'body',cursor:'mixed-page'},
+      {source:'all',limit:50,search:'收据',searchField:'body'}
+    ])
+  })
   it('clears visible draft search text as well as applied state when the owner session resets stores',async()=>{
     api.request.mockResolvedValue(page([]));const w=render(Unified);await flushPromises()
     await w.get('[data-search-text]').setValue('private query');await w.get('[data-search-field]').setValue('body')
