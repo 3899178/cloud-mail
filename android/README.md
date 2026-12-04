@@ -4,6 +4,8 @@
 
 客户端在 `https://mail.3899178.top` 打开原站。设备绑定、撤销与通知需要站点和 AWS 同步服务提供同一版本的设备接口。绑定凭据保存在 Android Keystore 保护的存储中。
 
+统一下载接口用 `X-Cloud-Mail-Attachment-Size` 提供已知的原附件字节数，App 边保存边核对，避免把截断的文件显示为保存成功。外部附件需要同步服务和网页网关都提供此响应头。旧版服务仍可下载，并在响应有 `Content-Length` 时核对大小。
+
 ## 构建
 
 使用 JDK 17、Android SDK 平台 36 及 Build Tools 36.0.0。Gradle Wrapper 固定了构建工具版本和下载校验值。运行下列命令构建调试 APK。Windows 可使用 `gradlew.bat`。

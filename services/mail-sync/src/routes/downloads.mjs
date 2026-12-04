@@ -1,4 +1,4 @@
-import { fail } from '../../../../shared/unified-mail/index.mjs';
+import { attachmentSizeHeader, fail } from '../../../../shared/unified-mail/index.mjs';
 
 export function createDownloads({ store, lifecycle }) {
   let active = 0;
@@ -35,7 +35,9 @@ export function createDownloads({ store, lifecycle }) {
           },
           cancel: cleanup,
         }, { highWaterMark: 0 });
-        return new Response(body, { headers });
+        const responseHeaders = new Headers(headers);
+        responseHeaders.set(attachmentSizeHeader, String(attachment.size));
+        return new Response(body, { headers: responseHeaders });
       } catch (error) { await cleanup(); throw error; }
     },
   };

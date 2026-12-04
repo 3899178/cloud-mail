@@ -1,6 +1,7 @@
 // Runtime-neutral contracts: safe for Cloudflare Workers and browsers. No storage or Node imports.
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
+export const attachmentSizeHeader = 'X-Cloud-Mail-Attachment-Size';
 export class MailError extends Error {
   constructor(code) { super(code); this.name = 'MailError'; this.code = code; }
 }

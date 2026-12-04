@@ -2,6 +2,8 @@ package top.m3899178.cloudmail
 
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
@@ -9,6 +11,21 @@ internal data class DeviceBinding(val id: String, val token: String, val expires
 internal data class MailUpdate(val unread: Int, val cursor: MailCursor)
 
 internal class MailHttpStatus(val status: Int) : IOException()
+
+internal fun copyAttachment(input: InputStream, output: OutputStream, expectedBytes: Long?, check: () -> Unit) {
+    val buffer = ByteArray(32_768)
+    var written = 0L
+    check()
+    while (true) {
+        val count = input.read(buffer)
+        check()
+        if (count == -1) break
+        written += count
+        if (expectedBytes != null && written > expectedBytes) throw IOException("Attachment exceeds its expected size")
+        output.write(buffer, 0, count)
+    }
+    if (expectedBytes != null && written != expectedBytes) throw IOException("Attachment ended before its expected size")
+}
 
 internal fun MailCursor.toJson(): JSONObject = JSONObject().put("local", local).put("external", external)
 internal fun JSONObject.mailCursor(): MailCursor =
@@ -33,14 +50,20 @@ internal class NativeMailApi(private val origin: MailOrigin) {
         return MailUpdate(count.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), data.mailCursor())
     }
 
-    fun streamDownload(url: String, cookie: String?, consume: (java.io.InputStream) -> Unit) {
+    fun streamDownload(url: String, cookie: String?, consume: (InputStream, Long?) -> Unit) {
         check(origin.acceptsDownload(url))
         val connection = connect(url)
         try {
             if (!cookie.isNullOrBlank()) connection.setRequestProperty("Cookie", cookie)
             val status = connection.responseCode
             if (status != 200) throw MailHttpStatus(status)
-            connection.inputStream.use(consume)
+            val size = connection.getHeaderField("X-Cloud-Mail-Attachment-Size")
+            val expectedBytes = if (size == null) {
+                connection.contentLengthLong.takeIf { it >= 0 }
+            } else {
+                size.toLongOrNull()?.takeIf { it >= 0 } ?: throw IOException("Invalid attachment size")
+            }
+            connection.inputStream.use { consume(it, expectedBytes) }
         } finally {
             connection.disconnect()
         }

@@ -84,6 +84,7 @@ it('joins invitation and cookie login to a real sync service for five isolated t
     expect(detail.data.message.text).toBe(`Synthetic private body tenant-${id} slot-1`);
     const attachment = detail.data.message.attachments[0];
     const stream = await request(`/unified/messages/${sharedRef}/attachments/${attachment.id}`, { headers });
+    expect(stream.headers.get('X-Cloud-Mail-Attachment-Size')).toBe(String(attachment.size));
     expect(stream.status).toBe(200);
     expect(await stream.text()).toBe(`test attachment tenant-${id} slot-1`);
   }

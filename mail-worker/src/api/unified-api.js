@@ -1,7 +1,7 @@
 import { unifiedFeed } from '../service/unified-feed';
 import app from '../hono/hono';
 import result from '../model/result';
-import { decodeSourceRef, fail } from '../../../shared/unified-mail/index.mjs';
+import { attachmentSizeHeader, decodeSourceRef, fail } from '../../../shared/unified-mail/index.mjs';
 import { proxyJson, syncRequest, boundedBody, parseJson } from '../service/sync-gateway';
 import { localDetail, localAttachment, localRead, localTrash, localSend } from '../service/unified-local';
 app.get('/unified/messages', async c => c.json(result.ok(await unifiedFeed(c))));
@@ -19,11 +19,13 @@ app.get('/unified/messages/:ref/attachments/:id', async c => {
   const response = await syncRequest(c, {
     path: '/v1/messages/' + encodeURIComponent(ref) + '/attachments/' + encodeURIComponent(id)
   });
+  const size = response.headers.get(attachmentSizeHeader);
   return new Response(response.body, {
     headers: {
       'Content-Type': 'application/octet-stream',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
+      ...(size !== null ? { [attachmentSizeHeader]: size } : {}),
       'Content-Disposition': response.headers.get('Content-Disposition') || 'attachment'
     }
   });

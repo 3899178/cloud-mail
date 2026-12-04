@@ -105,10 +105,12 @@ it('rejects other tenant local detail, mutation and attachment refs without touc
 });
 it('reads owned local content and original attachment bytes while sync unavailable',async()=>{
  await env.db.prepare("INSERT INTO email(email_id,user_id,account_id,subject,text,create_time) VALUES(1,1,1,'owned','body','2026-01-01 00:00:00')").run();
- await env.db.prepare("INSERT INTO attachments(att_id,user_id,account_id,email_id,key,filename) VALUES(1,1,1,1,'attachments/test','f.txt')").run();
+ await env.db.prepare("INSERT INTO attachments(att_id,user_id,account_id,email_id,key,filename,size) VALUES(1,1,1,1,'attachments/test','f.txt',14)").run();
  await env.kv.put('attachments/test','original bytes');
  const detail=await req('/unified/messages/'+ref(1,1));expect(detail.status).toBe(200);expect((await detail.json()).data.message.text).toBe('body');
- const attachment=await req('/unified/messages/'+ref(1,1)+'/attachments/1');expect(await attachment.text()).toBe('original bytes');
+ const attachment=await req('/unified/messages/'+ref(1,1)+'/attachments/1');
+ expect(attachment.headers.get('X-Cloud-Mail-Attachment-Size')).toBe('14');
+ expect(await attachment.text()).toBe('original bytes');
 });
 it('external upload forwards a stream and cannot bypass JSON size boundary',async()=>{
  env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test';const chunks=[];

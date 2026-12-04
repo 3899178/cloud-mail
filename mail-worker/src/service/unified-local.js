@@ -1,4 +1,4 @@
-import { decodeSourceRef, encodeSourceRef, fail } from '../../../shared/unified-mail/index.mjs';
+import { attachmentSizeHeader, decodeSourceRef, encodeSourceRef, fail } from '../../../shared/unified-mail/index.mjs';
 import r2Service from './r2-service';
 import emailService from './email-service';
 import permService from './perm-service';
@@ -54,6 +54,7 @@ export async function localAttachment(c, ref, id) {
       'Content-Type': 'application/octet-stream',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
+      ...(Number.isSafeInteger(att.size) && att.size >= 0 ? { [attachmentSizeHeader]: String(att.size) } : {}),
       'Content-Disposition': `attachment; filename="attachment"; filename*=UTF-8''${encodeURIComponent(att.filename || 'attachment').replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16))}`
     }
   });

@@ -265,17 +265,9 @@ class MainActivity : Activity() {
         downloadExecutor.execute {
             val saved = runCatching {
                 checkDownload(download)
-                api.streamDownload(download.url, download.cookie) { input ->
+                api.streamDownload(download.url, download.cookie) { input, expectedBytes ->
                     val output = contentResolver.openOutputStream(target) ?: throw IOException("Download destination unavailable")
-                    output.use {
-                        val buffer = ByteArray(32_768)
-                        while (true) {
-                            val count = input.read(buffer)
-                            checkDownload(download)
-                            if (count < 0) break
-                            it.write(buffer, 0, count)
-                        }
-                    }
+                    output.use { copyAttachment(input, it, expectedBytes) { checkDownload(download) } }
                 }
             }.isSuccess
             if (!saved) runCatching { DocumentsContract.deleteDocument(contentResolver, target) }
