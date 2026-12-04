@@ -1,8 +1,16 @@
 package top.m3899178.cloudmail
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
+import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.NetworkType
+import androidx.work.WorkManager
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -42,5 +50,52 @@ class DeviceStateTest {
         DeviceState.invalidate(context, old.id)
         assertEquals(next, DeviceState.binding(context))
         assertEquals(listOf(2), delivered)
+    }
+
+    @Test fun schedulesOnePeriodicCheckAndClearsTheJobAndNotificationOnUnbind() {
+        val workManager = WorkManager.getInstance(context)
+        fun activeJobs() = workManager.getWorkInfosForUniqueWork(MailNotificationWorker.WORK_NAME)
+            .get(5, TimeUnit.SECONDS).filterNot { it.state.isFinished }
+
+        MailNotificationWorker.schedule(context)
+        awaitCondition("Periodic notification check should be scheduled") { activeJobs().size == 1 }
+        val check = activeJobs().single()
+        assertEquals(TimeUnit.MINUTES.toMillis(15), requireNotNull(check.periodicityInfo).repeatIntervalMillis)
+        assertEquals(NetworkType.CONNECTED, check.constraints.requiredNetworkType)
+        MailNotificationWorker.schedule(context)
+        assertEquals(listOf(check.id), activeJobs().map { it.id })
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (!context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+                assertFalse(MailNotificationWorker.canNotify(context))
+            }
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+            )
+        }
+        assertTrue(MailNotificationWorker.canNotify(context))
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        val channel = notifications.notificationChannels.single { it.name == context.getString(R.string.notification_channel) }
+        val notification = Notification.Builder(context, channel.id).setSmallIcon(R.drawable.ic_mail)
+            .setContentText(context.getString(R.string.new_mail_count, 2)).build()
+        notifications.notify(MailNotificationWorker.NOTIFICATION_ID, notification)
+        awaitCondition("Test notification should be visible to the app") {
+            notifications.activeNotifications.any { it.id == MailNotificationWorker.NOTIFICATION_ID }
+        }
+
+        DeviceState.invalidate(context)
+        awaitCondition("Invalidating the device should cancel its job") { activeJobs().isEmpty() }
+        awaitCondition("Invalidating the device should remove its visible notification") {
+            notifications.activeNotifications.none { it.id == MailNotificationWorker.NOTIFICATION_ID }
+        }
+    }
+
+    private fun awaitCondition(failure: String, condition: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (condition()) return
+            SystemClock.sleep(100)
+        }
+        assertTrue(failure, condition())
     }
 }
