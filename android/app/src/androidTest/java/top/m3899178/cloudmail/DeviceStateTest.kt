@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
 import android.os.SystemClock
+import android.webkit.URLUtil
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.NetworkType
@@ -88,6 +89,17 @@ class DeviceStateTest {
         awaitCondition("Invalidating the device should remove its visible notification") {
             notifications.activeNotifications.none { it.id == MailNotificationWorker.NOTIFICATION_ID }
         }
+    }
+
+    @Test fun usesTheOriginalAttachmentNameFromTheGateway() {
+        val url = "https://mail.3899178.top/api/unified/messages/ref/attachments/1"
+        val mime = "application/octet-stream"
+        val unicode = "attachment; filename=\"attachment\"; filename*=UTF-8''%E8%AF%B4%E6%98%8E%E4%B9%A6"
+        assertEquals("说明书", attachmentSaveName(url, unicode, mime))
+        val delimited = "attachment; filename=\"attachment\"; filename*=UTF-8''a%2Fb%5Cc%0D%0A%2B%25.txt"
+        assertEquals("a_b_c__+%.txt", attachmentSaveName(url, delimited, mime))
+        assertEquals("report.txt", attachmentSaveName(url, "attachment; filename=\"report.txt\"", mime))
+        assertEquals(URLUtil.guessFileName(url, null, mime), attachmentSaveName(url, null, mime))
     }
 
     private fun awaitCondition(failure: String, condition: () -> Boolean) {

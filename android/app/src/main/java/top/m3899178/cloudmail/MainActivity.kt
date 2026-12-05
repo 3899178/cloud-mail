@@ -29,6 +29,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
+import androidx.webkit.URLUtilCompat
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -225,9 +226,7 @@ class MainActivity : Activity() {
     private fun chooseDownload(url: String, disposition: String?, mime: String?) {
         if (!origin.accepts(web.url.orEmpty()) || !origin.acceptsDownload(url)) return
         if (pendingDownload != null) return
-        val filename = URLUtil.guessFileName(url, disposition, mime).map {
-            if (it == '/' || it == '\\' || it.isISOControl()) '_' else it
-        }.joinToString("")
+        val filename = attachmentSaveName(url, disposition, mime)
         pendingDownload = Download(url, CookieManager.getInstance().getCookie(url), DeviceState.currentGeneration())
         try {
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -316,4 +315,13 @@ class MainActivity : Activity() {
         const val SAVE_ATTACHMENT = 202
         const val NOTIFICATION_PERMISSION = 203
     }
+}
+
+internal fun attachmentSaveName(url: String, disposition: String?, mime: String?): String {
+    val statedName = disposition?.let(URLUtilCompat::getFilenameFromContentDisposition)
+        ?.takeIf { it.isNotBlank() && it != "." && it != ".." }
+    val filename = statedName ?: URLUtil.guessFileName(url, disposition, mime)
+    return filename.map {
+        if (it == '/' || it == '\\' || it.isISOControl()) '_' else it
+    }.joinToString("")
 }
