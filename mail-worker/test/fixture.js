@@ -9,11 +9,12 @@ import { regKey } from '../src/entity/reg-key';
 import { oauth } from '../src/entity/oauth';
 import { perm } from '../src/entity/perm';
 import { rolePerm } from '../src/entity/role-perm';
+import { star } from '../src/entity/star';
 import Kv from '../src/const/kv-const';
 import jwt from '../src/utils/jwt-utils';
 import registrationMigration from '../migrations/0002_registration_admission.sql?raw';
 export async function fixture() {
- for (const table of [user,account,email,att,role,regKey,oauth,perm,rolePerm]) {
+ for (const table of [user,account,email,att,role,regKey,oauth,perm,rolePerm,star]) {
   const {name,columns}=getTableConfig(table);
   const fields=columns.map(c=>`"${c.name}" ${c.getSQLType()} ${c.primary?'PRIMARY KEY AUTOINCREMENT':''} ${c.notNull?'NOT NULL':''} ${name==='reg_key'&&c.name==='code'?'COLLATE NOCASE':''} ${c.default===undefined?'':`DEFAULT ${typeof c.default==='number'?c.default:typeof c.default==='string'?"'"+c.default.replaceAll("'","''")+"'":'CURRENT_TIMESTAMP'}`}`);
   await env.db.prepare(`CREATE TABLE IF NOT EXISTS "${name}" (${fields.join(',')})`).run();
