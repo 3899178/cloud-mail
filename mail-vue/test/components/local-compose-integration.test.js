@@ -12,9 +12,10 @@ import {useUiStore} from '@/store/ui.js'
 import {session} from '@/auth/session.js'
 import {encodeSourceRef} from '../../../shared/unified-mail/index.mjs'
 
-const boundary=vi.hoisted(()=>({request:vi.fn(),download:vi.fn(),send:vi.fn(),payloads:[],owner:null}))
+const boundary=vi.hoisted(()=>({request:vi.fn(),download:vi.fn(),send:vi.fn(),confirm:vi.fn(),database:{value:null},payloads:[],owner:null}))
 vi.mock('@/router/index.js',()=>({default:{replace:vi.fn()}}))
-vi.mock('@/db/db.js',()=>({default:{value:{}}}))
+vi.mock('@/db/db.js',()=>({default:boundary.database}))
+vi.mock('element-plus',async importOriginal=>({...await importOriginal(),ElMessageBox:{confirm:boundary.confirm}}))
 vi.mock('@/request/email.js',()=>({emailSend:(...args)=>boundary.send(...args)}))
 vi.mock('@/request/unified.js',()=>({request:(...args)=>boundary.request(...args),downloadAttachment:(...args)=>boundary.download(...args),attachmentUrl:(ref,id)=>'/api/unified/messages/'+ref+'/attachments/'+id}))
 vi.mock('@/store/user.js',async()=>{const{reactive}=await import('vue');boundary.owner=reactive({user:{email:'owned@test',name:'Owner',account:{accountId:1},permKeys:['*']},refreshUserInfo:vi.fn()});return {useUserStore:()=>boundary.owner}})
@@ -25,7 +26,7 @@ const Send=defineComponent({emits:['click'],template:'<button data-send @click="
 let w,editor,content,writes,feed
 const source=(extra={})=>({ref:encodeSourceRef({source:'cloud-mail',accountId:'1',id:'7'}),source:'cloud-mail',accountId:'1',receivedAt:1,from:'sender@test',subject:'Source',text:'',html:'',attachments:[],...extra})
 beforeEach(()=>{
-  vi.useFakeTimers();boundary.request.mockReset();boundary.download.mockReset();boundary.send.mockReset();boundary.payloads=[];boundary.owner.user.email='owned@test'
+  vi.useFakeTimers();boundary.request.mockReset();boundary.download.mockReset();boundary.send.mockReset();boundary.confirm.mockReset();boundary.database.value=null;boundary.payloads=[];boundary.owner.user.email='owned@test'
   session.advance();session.authenticated=true;const pinia=createPinia();setActivePinia(pinia)
   boundary.request.mockResolvedValue([{accountId:1,email:'owned@test',name:'Owned'}])
   boundary.send.mockImplementation(async form=>{boundary.payloads.push(JSON.parse(JSON.stringify(form)));return [{emailId:8,subject:form.subject}]})
@@ -38,6 +39,82 @@ beforeEach(()=>{
 })
 afterEach(()=>{feed?.unmount();feed=null;w.unmount();delete window.tinymce;vi.unstubAllGlobals();vi.useRealTimers()})
 async function quote(kind,message,check,options){const result=openLocalComposer(kind,message,check,options);result.catch(()=>{});await flushPromises();await vi.runOnlyPendingTimersAsync();await result;await flushPromises();return content}
+function draftDatabase(name) {
+  return {
+    name,
+    draft: { add: vi.fn().mockResolvedValue(3) },
+    att: { add: vi.fn().mockResolvedValue(3) },
+    transaction: vi.fn((_mode, _draft, _att, save) => save()),
+  }
+}
+async function closeDraftEditor() { await w.get('.title > div:last-child').trigger('click'); await flushPromises() }
+function switchDraftOwner(database) {
+  session.advance()
+  boundary.owner.user.email = database.name
+  boundary.database.value = database
+}
+function openLocalDraft(subject, attachments = []) {
+  w.vm.openDraft({ accountId: 1, sendEmail: boundary.owner.user.email, receiveEmail: [], subject, content: '<p>Draft body</p>', attachments })
+}
+
+describe('local draft persistence during account changes', () => {
+  it('ignores a previous session’s save confirmation without changing the new draft editor', async () => {
+    const first = draftDatabase('owned@test')
+    const second = draftDatabase('new-owner@test')
+    boundary.database.value = first
+    let confirm
+    boundary.confirm.mockImplementationOnce(() => new Promise(resolve => { confirm = resolve }))
+    openLocalDraft('Original draft')
+    await closeDraftEditor()
+    switchDraftOwner(second)
+    await flushPromises()
+    expect(w.get('.send').element.style.display).toBe('none')
+    openLocalDraft('New owner draft')
+    await vi.runOnlyPendingTimersAsync()
+    await flushPromises()
+    expect(w.get('.send').element.style.display).not.toBe('none')
+    confirm()
+    await flushPromises()
+    expect(first.draft.add).not.toHaveBeenCalled()
+    expect(second.draft.add).not.toHaveBeenCalled()
+    expect(w.get('.send').element.style.display).not.toBe('none')
+    expect(w.get('[data-subject]').element.value).toBe('New owner draft')
+  })
+
+  it('saves the confirmed letter and captured attachment together in its original account database', async () => {
+    const first = draftDatabase('owned@test')
+    const second = draftDatabase('new-owner@test')
+    boundary.database.value = first
+    let finishInsert
+    first.draft.add.mockImplementationOnce(() => new Promise(resolve => { finishInsert = resolve }))
+    boundary.confirm.mockResolvedValueOnce()
+    const attachment = { filename: 'fixture.txt', size: 1, contentType: 'text/plain', content: 'YQ==' }
+    openLocalDraft('Confirmed draft', [attachment])
+    await closeDraftEditor()
+    switchDraftOwner(second)
+    openLocalDraft('New owner draft')
+    finishInsert(3)
+    await flushPromises()
+    expect(first.transaction).toHaveBeenCalledWith('rw', first.draft, first.att, expect.any(Function))
+    expect(first.draft.add).toHaveBeenCalledWith(expect.objectContaining({ subject: 'Confirmed draft' }))
+    expect(first.att.add).toHaveBeenCalledWith({ draftId: 3, attachments: [attachment] })
+    expect(second.att.add).not.toHaveBeenCalled()
+    expect(w.get('[data-subject]').element.value).toBe('New owner draft')
+  })
+
+  it('leaves the editor open when draft storage fails', async () => {
+    const active = draftDatabase('owned@test')
+    boundary.database.value = active
+    active.transaction.mockRejectedValueOnce(new Error('Fixture storage quota'))
+    boundary.confirm.mockResolvedValueOnce()
+    openLocalDraft('Keep unsaved text')
+    await closeDraftEditor()
+    expect(w.find('.send').isVisible()).toBe(true)
+    expect(w.get('[data-subject]').element.value).toBe('Keep unsaved text')
+    expect(ElMessage).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'draftStorageErrorMsg', type: 'error' }))
+  })
+})
+
 function rendered(html){const node=document.createElement('template');node.innerHTML=html;return node.content}
 const attachment={id:'9',filename:'original.bin',contentType:'application/octet-stream',size:7}
 function originalStream(){return new ReadableStream({start(controller){controller.enqueue(Uint8Array.from([0,255,128,1,13,10,42]));controller.close()}})}

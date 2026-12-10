@@ -3,23 +3,16 @@ import {useUserStore} from "@/store/user.js"
 import { watch, shallowRef } from "vue";
 
 const userStore = useUserStore();
+const db = shallowRef(null);
 
-
-let db =  shallowRef({})
-
-function createDB() {
-    db.value = new Dexie(userStore.user.email);
-    db.value.version(1).stores({
-        draft: '++draftId,createTime'
-    })
-
-    db.value.version(1).stores({
-        att: 'draftId'
-    })
-}
-
-createDB()
-
-watch(() => userStore.user.email,() => createDB())
+watch(() => userStore.user.email, email => {
+    if (!email) {
+        db.value = null;
+        return;
+    }
+    const database = new Dexie(email);
+    database.version(1).stores({ draft: '++draftId,createTime', att: 'draftId' });
+    db.value = database;
+}, { immediate: true, flush: 'sync' });
 
 export default db;

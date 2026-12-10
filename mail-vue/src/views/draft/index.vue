@@ -26,9 +26,12 @@
 import emailScroll from "@/components/email-scroll/index.vue"
 import {emailDelete} from "@/request/email.js";
 import {starAdd, starCancel} from "@/request/star.js";
-import {defineOptions, ref, watch, toRaw} from "vue";
+import {ref, watch, toRaw} from "vue";
 import {useUiStore} from "@/store/ui.js";
 import {userDraftStore} from "@/store/draft.js";
+import {session} from "@/auth/session.js";
+import {useI18n} from 'vue-i18n'
+import {ElMessage} from 'element-plus'
 import db from "@/db/db.js"
 
 defineOptions({
@@ -37,55 +40,70 @@ defineOptions({
 
 const draftStore = userDraftStore();
 const uiStore = useUiStore();
-const scroll = ref({})
+const scroll = ref(null)
+const { t } = useI18n()
 
-watch(() => draftStore.setDraft, async () => {
-
-  const draft = toRaw(draftStore.setDraft)
-  const draftId = draft.draftId
-  const attachments = toRaw(draftStore.setDraft.attachments)
-
-  delete draft.draftId
-  delete draft.attachments
-
-  if (!draft.content && !draft.subject && !(draft.receiveEmail.length > 0)) {
-    await db.value.draft.delete(draftId);
-    await db.value.att.delete(draftId);
-    draftStore.refreshList++
-    return;
+async function changeDrafts(mutate) {
+  const database = db.value
+  if (!database) return
+  const lease = session.lease()
+  const current = () => lease.current() && database === db.value
+  try {
+    await database.transaction('rw', database.draft, database.att, () => mutate(database))
+    if (current()) draftStore.refreshList++
+  } catch {
+    if (current()) ElMessage({ message: t('draftStorageErrorMsg'), type: 'error', plain: true })
   }
+}
 
-  await db.value.draft.update(draftId, draft);
-  await db.value.att.update(draftId, {attachments: attachments});
-  draftStore.refreshList++
-}, {
-  deep: true
+watch(() => draftStore.setDraft, change => {
+  const { draftId, attachments = [], ...draft } = toRaw(change)
+  if (!draftId) return
+
+  return changeDrafts(async database => {
+    if (!draft.content && !draft.subject && !draft.receiveEmail?.length) {
+      await database.draft.delete(draftId)
+      await database.att.delete(draftId)
+      return
+    }
+    if (await database.draft.update(draftId, draft)) {
+      await database.att.put({ draftId, attachments: toRaw(attachments) })
+    }
+  })
 })
 
 watch(() => draftStore.refreshList, async () => {
-  const {list} = await getEmailList();
-    scroll.value.emailList.length = 0
-    scroll.value.handleList(list);
-    scroll.value.emailList.push(...list)
+  const lease = session.lease()
+  const {list} = await getEmailList()
+  if (!lease.current() || !scroll.value) return
+  scroll.value.emailList.length = 0
+  scroll.value.handleList(list)
+  scroll.value.emailList.push(...list)
 })
 
-function getEmailList() {
-  return new Promise((resolve, reject) => {
-    db.value.draft.orderBy('createTime').reverse().toArray().then(list => {
-      resolve({list})
-    })
+async function getEmailList() {
+  const database = db.value
+  if (!database) return { list: [] }
+  const lease = session.lease()
+  const list = await database.draft.orderBy('createTime').reverse().toArray()
+  return { list: lease.current() && database === db.value ? list : [] }
+}
+
+function deleteDraft(draftIds) {
+  return changeDrafts(async database => {
+    await database.draft.bulkDelete(draftIds)
+    await database.att.bulkDelete(draftIds)
   })
 }
 
-async function deleteDraft(draftIds) {
-  await db.value.draft.bulkDelete(draftIds);
-  draftStore.refreshList++
-}
-
 async function jumpContent(email) {
-  const att = await db.value.att.get(email.draftId)
-  email.attachments = att.attachments
-  uiStore.writerRef.openDraft(email);
+  const database = db.value
+  if (!database) return
+  const lease = session.lease()
+  const att = await database.att.get(email.draftId)
+  if (lease.current() && database === db.value) {
+    uiStore.writerRef?.openDraft({ ...email, attachments: att?.attachments ?? [] })
+  }
 }
 
 </script>

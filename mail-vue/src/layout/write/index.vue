@@ -153,9 +153,9 @@ const sourceError=ref('')
 let percentMessage = null
 let sending = false
 let activeSend = null
+let pendingDraftClose = null
 let quoteRevision=0
 let quoteController=new AbortController()
-let importedSource=false
 function advanceQuote(){quoteRevision++;quoteController.abort();quoteController=new AbortController()}
 function sourceLease(){const revision=quoteRevision;return {signal:quoteController.signal,current:()=>revision===quoteRevision,assertCurrent(){if(revision!==quoteRevision)throw Object.assign(new Error(),{code:'STALE_SESSION'})}}}
 const defValue = ref('')
@@ -367,8 +367,9 @@ async function sendEmail() {
   }
   try{assertLegacyPayload(form)}catch(error){sourceError.value=error.code==='ATTACHMENT_LIMIT'?'附件最多 10 个，请移除多余附件。':'邮件内容和附件超过当前站点 100MB 请求上限，请移除附件或缩短正文。';return}
   sourceError.value=''
-  const sendLease=session.lease(),sendRevision=quoteRevision,importedSend=importedSource
-  const sendCurrent=()=>{if(importedSend){sendLease.assertCurrent();if(sendRevision!==quoteRevision)throw Object.assign(new Error(),{code:'STALE_SESSION'})}}
+  const sendLease = session.lease()
+  const composerLease = sourceLease()
+  const sendCurrent = () => sendLease.current() && composerLease.current()
 
   percentMessage = ElMessage({
     message: () => h(sendPercent, {value: percent.value, desc: t('sending')}),
@@ -386,10 +387,10 @@ async function sendEmail() {
 
   emailSend(form, (e) => {
     if(activeSend!==operation)return
-    if(importedSend&&(!sendLease.current()||sendRevision!==quoteRevision))return
+    if (!sendCurrent()) return
     percent.value = Math.round((e.loaded * 98) / e.total)
   }).then(result => {
-    sendCurrent()
+    if (!sendCurrent()) return
     const emailList = Array.isArray(result) ? result : result.emails
     const email = emailList[0]
     emailList.forEach(item => {
@@ -428,7 +429,7 @@ async function sendEmail() {
     show.value = false
     resetForm();
   }).catch((e) => {
-    if(importedSend&&(!sendLease.current()||sendRevision!==quoteRevision||isStaleSession(e)))return
+    if (!sendCurrent() || isStaleSession(e)) return
     ElNotification({
       title: t('sendFailMsg'),
       type: e.code === 403 ? 'warning' : 'error',
@@ -464,11 +465,11 @@ function addRecipientRecord() {
 
 function resetForm() {
   advanceQuote()
-  importedSource=false
   sourceError.value=''
   form.receiveEmail = []
   form.subject = ''
   form.content = ''
+  form.text = ''
   form.manyType = 'together'
   form.attachments = []
   form.sendType = ''
@@ -478,7 +479,7 @@ function resetForm() {
   backReply.subject = ''
   backReply.receiveEmail = []
   backReply.sendType = ''
-  editor.value.clearEditor()
+  editor.value?.clearEditor()
 }
 
 function change(content, text) {
@@ -509,7 +510,6 @@ async function openImportedSource(kind,email,options){
   try{
     await nextTick();current()
     Object.assign(form,prepared,{attachments:options.attachments||[]})
-    importedSource=true
     defValue.value=prepared.content
     open(true)
     await nextTick();current()
@@ -637,9 +637,23 @@ onUnmounted(() => {
   advanceQuote()
   window.removeEventListener('keydown', handleKeyDown);
 });
-watch(()=>userStore.user.email,()=>{advanceQuote();if(importedSource){percentMessage?.close();percentMessage=null;activeSend=null;sending=false;percent.value=0;show.value=false;resetForm();defValue.value=''}},{flush:'sync'})
+watch(() => userStore.user.email, () => {
+  percentMessage?.close()
+  percentMessage = null
+  activeSend = null
+  sending = false
+  percent.value = 0
+  show.value = false
+  showContacts.value = false
+  resetForm()
+  form.sendEmail = ''
+  form.accountId = -1
+  form.name = ''
+  defValue.value = ''
+}, { flush: 'sync' })
 
-function close() {
+async function close() {
+  if (!show.value || pendingDraftClose?.()) return
   advanceQuote()
 
   if (selectStatus) openSelect();
@@ -675,30 +689,42 @@ function close() {
     }
   }
 
-  ElMessageBox.confirm(t('saveDraftConfirm'), {
-    confirmButtonText: t('confirm'),
-    cancelButtonText: t('cancel'),
-    type: 'warning',
-    distinguishCancelAndClose: true
-  }).then(async () => {
-    const formData = {...toRaw(form)};
-    delete formData.draftId
-    delete formData.attachments
-    formData.createTime = dayjs().utc().format('YYYY-MM-DD HH:mm:ss');
-    const draftId = await db.value.draft.add({...formData})
-    db.value.att.add({draftId, attachments: toRaw(form.attachments)})
+  const database = db.value
+  if (!database || database.name !== userStore.user.email) return
+  const ownerLease = session.lease()
+  const composerLease = sourceLease()
+  const current = () => ownerLease.current() && composerLease.current() && database === db.value
+  const { draftId: _draftId, attachments, ...fields } = toRaw(form)
+  const draft = { ...fields, receiveEmail: [...fields.receiveEmail], createTime: dayjs().utc().format('YYYY-MM-DD HH:mm:ss') }
+  const files = attachments.map(attachment => ({ ...toRaw(attachment) }))
+  pendingDraftClose = current
+  try {
+    await ElMessageBox.confirm(t('saveDraftConfirm'), {
+      confirmButtonText: t('confirm'),
+      cancelButtonText: t('cancel'),
+      type: 'warning',
+      distinguishCancelAndClose: true
+    })
+    if (!current()) return
+    await database.transaction('rw', database.draft, database.att, async () => {
+      const draftId = await database.draft.add(draft)
+      await database.att.add({ draftId, attachments: files })
+    })
+    if (!current()) return
     draftStore.refreshList++
     show.value = false
-    await nextTick(() => {
-      resetForm()
-    })
-  }).catch((action) => {
+    resetForm()
+  } catch (action) {
+    if (!current()) return
     if (action === 'cancel') {
       show.value = false
       resetForm()
+    } else if (action !== 'close') {
+      ElMessage({ message: t('draftStorageErrorMsg'), type: 'error', plain: true })
     }
-  })
-
+  } finally {
+    if (pendingDraftClose === current) pendingDraftClose = null
+  }
 }
 
 </script>

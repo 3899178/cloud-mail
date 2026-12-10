@@ -284,6 +284,7 @@ const en = {
     sendSuccessMsg: 'Send successful',
     sendFailMsg: 'Send failed',
     saveDraftConfirm: 'Save draft?',
+    draftStorageErrorMsg: 'Draft storage failed. Please try again.',
     delEmailsConfirm: 'Confirm deletion of selected emails?',
     delOneEmailConfirm: 'Confirm deletion of this email?',
     sending: 'Sending email...',

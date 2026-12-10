@@ -245,6 +245,7 @@ import {sleep} from "@/utils/time-utils.js"
 import {fromNow} from "@/utils/day.js";
 import {useI18n} from "vue-i18n";
 import {EmailUnreadEnum} from "@/enums/email-enum.js";
+import {session} from "@/auth/session.js";
 import { UseVirtualList } from '@vueuse/components'
 import { useScroll } from '@vueuse/core'
 
@@ -675,15 +676,16 @@ async function copyCode(code) {
 }
 
 function handleDelete() {
+  const draftLease = props.type === 'draft' ? session.lease() : null;
+  const draftIds = draftLease ? getSelectedDraftsIds() : null;
   ElMessageBox.confirm(t('delEmailsConfirm'), {
     confirmButtonText: t('confirm'),
     cancelButtonText: t('cancel'),
     type: 'warning'
   }).then(() => {
 
-    if (props.type === 'draft') {
-      const draftIds = getSelectedDraftsIds();
-      emit('delete-draft', draftIds);
+    if (draftLease) {
+      if (draftLease.current()) emit('delete-draft', draftIds);
       return;
     }
 
