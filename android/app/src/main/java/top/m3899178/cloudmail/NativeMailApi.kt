@@ -5,6 +5,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URL
+import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
 
 internal data class DeviceBinding(val id: String, val token: String, val expiresAt: Long, val cursor: MailCursor)
@@ -18,6 +19,48 @@ internal data class MailUpdate(val unread: Int, val cursor: MailCursor) {
 }
 
 internal class MailHttpStatus(val status: Int) : IOException()
+
+internal class AttachmentQueue {
+    private val executor = Executors.newSingleThreadExecutor()
+
+    fun submit(task: (checkActive: () -> Unit) -> Unit) {
+        executor.execute {
+            task {
+                if (executor.isShutdown || Thread.currentThread().isInterrupted) throw IOException("Download interrupted")
+            }
+        }
+    }
+
+    // The picker may already have created an empty document for each queued
+    // task. Let them run their cancellation cleanup without starting any I/O
+    // against the mail server.
+    fun close() = executor.shutdown()
+}
+
+internal enum class DownloadResult { SAVED, FAILED, CLEANUP_FAILED }
+
+internal fun saveAttachment(
+    check: () -> Unit,
+    transfer: ((InputStream, Long?) -> Unit) -> Unit,
+    open: () -> OutputStream,
+    delete: () -> Boolean,
+): DownloadResult {
+    val saved = runCatching {
+        var copied = false
+        check()
+        transfer { input, expected ->
+            check()
+            open().use { copyAttachment(input, it, expected, check) }
+            copied = true
+        }
+        // Both document providers and network streams can block during close.
+        check()
+        if (!copied) throw IOException("Missing attachment response")
+    }.isSuccess
+    if (saved) return DownloadResult.SAVED
+    return if (runCatching { delete() }.getOrDefault(false)) DownloadResult.FAILED
+    else DownloadResult.CLEANUP_FAILED
+}
 
 internal fun copyAttachment(input: InputStream, output: OutputStream, expectedBytes: Long?, check: () -> Unit) {
     val buffer = ByteArray(32_768)

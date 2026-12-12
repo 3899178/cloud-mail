@@ -43,4 +43,70 @@ class AttachmentDownloadTest {
         copyAttachment(data.inputStream(), destination, null) {}
         assertArrayEquals(data, destination.toByteArray())
     }
+
+    @Test fun signOutDuringCloseDiscardsTheDocument() {
+        var current = true
+        var deleted = 0
+        val result = saveAttachment(
+            check = { if (!current) throw IOException("session changed") },
+            transfer = { consume -> consume(data.inputStream(), data.size.toLong()) },
+            open = { object : ByteArrayOutputStream() {
+                override fun close() { super.close(); current = false }
+            } },
+            delete = { deleted++; true },
+        )
+        assertEquals(1, deleted)
+        assertEquals(DownloadResult.FAILED, result)
+    }
+
+    @Test fun expiredTransferCannotOpenDestinationAndReportsFailedCleanup() {
+        for (throws in listOf(false, true)) {
+            var current = true
+            var opened = false
+            val result = saveAttachment(
+                check = { if (!current) throw IOException("session changed") },
+                transfer = { consume -> current = false; consume(data.inputStream(), null) },
+                open = { opened = true; ByteArrayOutputStream() },
+                delete = { if (throws) throw IOException("provider offline"); false },
+            )
+            assertEquals(false, opened)
+            assertEquals(DownloadResult.CLEANUP_FAILED, result)
+        }
+    }
+
+    @Test fun closeDrainsCreatedDocumentsWithoutStartingQueuedTransfers() {
+        val queue = AttachmentQueue()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val finished = java.util.concurrent.CountDownLatch(2)
+        val results = mutableListOf<DownloadResult>()
+        var transfers = 0
+        var cleaned = 0
+        repeat(2) {
+            queue.submit { check ->
+                results += saveAttachment(
+                    check = check,
+                    transfer = { consume ->
+                        transfers++
+                        entered.countDown()
+                        release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                        consume(data.inputStream(), null)
+                    },
+                    open = { ByteArrayOutputStream() },
+                    delete = { cleaned++; true },
+                )
+                finished.countDown()
+            }
+        }
+        try {
+            assertEquals(true, entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            queue.close()
+            release.countDown()
+        }
+        assertEquals(true, finished.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(listOf(DownloadResult.FAILED, DownloadResult.FAILED), results)
+        assertEquals(1, transfers)
+        assertEquals(2, cleaned)
+    }
 }

@@ -42,7 +42,7 @@ class MainActivity : Activity() {
     private val origin = MailOrigin(BuildConfig.MAIL_ORIGIN)
     private val api = NativeMailApi(origin)
     private val enrollmentExecutor = Executors.newSingleThreadExecutor()
-    private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val downloads = AttachmentQueue()
     private lateinit var web: WebView
     private lateinit var noticeButton: Button
     private var pendingEnrollment: Enrollment? = null
@@ -256,27 +256,27 @@ class MainActivity : Activity() {
             val download = pendingDownload
             pendingDownload = null
             val target = data?.data
-            if (resultCode == RESULT_OK && target != null && download != null) saveDownload(download, target)
+            if (resultCode == RESULT_OK && target?.scheme == "content" && download != null) saveDownload(download, target)
         }
     }
 
     private fun saveDownload(download: Download, target: Uri) {
-        downloadExecutor.execute {
-            val saved = runCatching {
-                checkDownload(download)
-                api.streamDownload(download.url, download.cookie) { input, expectedBytes ->
-                    val output = contentResolver.openOutputStream(target) ?: throw IOException("Download destination unavailable")
-                    output.use { copyAttachment(input, it, expectedBytes) { checkDownload(download) } }
-                }
-            }.isSuccess
-            if (!saved) runCatching { DocumentsContract.deleteDocument(contentResolver, target) }
-            runOnUiThread { if (!isDestroyed) show(if (saved) R.string.download_complete else R.string.download_failed) }
-        }
-    }
-
-    private fun checkDownload(download: Download) {
-        if (Thread.currentThread().isInterrupted || DeviceState.currentGeneration() != download.generation) {
-            throw IOException("Download interrupted")
+        downloads.submit { checkActive ->
+            val result = saveAttachment(
+                check = {
+                    checkActive()
+                    if (DeviceState.currentGeneration() != download.generation) throw IOException("Session changed")
+                },
+                transfer = { consume -> api.streamDownload(download.url, download.cookie, consume) },
+                open = { contentResolver.openOutputStream(target) ?: throw IOException("Download destination unavailable") },
+                delete = { DocumentsContract.deleteDocument(contentResolver, target) },
+            )
+            val message = when (result) {
+                DownloadResult.SAVED -> R.string.download_complete
+                DownloadResult.FAILED -> R.string.download_failed
+                DownloadResult.CLEANUP_FAILED -> R.string.download_cleanup_failed
+            }
+            runOnUiThread { if (!isDestroyed) show(message) }
         }
     }
 
@@ -301,7 +301,7 @@ class MainActivity : Activity() {
         pendingEnrollment = null
         fileChooser?.callback?.onReceiveValue(null)
         enrollmentExecutor.shutdownNow()
-        downloadExecutor.shutdownNow()
+        downloads.close()
         (web.parent as? LinearLayout)?.removeView(web)
         web.destroy()
         super.onDestroy()

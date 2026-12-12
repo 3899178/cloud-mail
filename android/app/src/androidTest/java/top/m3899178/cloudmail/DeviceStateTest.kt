@@ -133,4 +133,33 @@ class DeviceStateTest {
         }
         assertTrue(failure, condition())
     }
+
+    @Test fun closesAndRemovesOnlyTheInterruptedAttachmentOnSessionChange() {
+        val bytes = ByteArray(65_547) { it.toByte() }
+        val kept = java.io.File.createTempFile("kept", ".bin", context.cacheDir)
+        val partial = java.io.File.createTempFile("partial", ".bin", context.cacheDir)
+        val generation = DeviceState.currentGeneration()
+        fun save(file: java.io.File, cancel: Boolean) = saveAttachment(
+            check = { check(DeviceState.currentGeneration() == generation) },
+            transfer = { consume -> consume(bytes.inputStream(), bytes.size.toLong()) },
+            open = {
+                object : java.io.FileOutputStream(file) {
+                    override fun write(buffer: ByteArray, offset: Int, count: Int) {
+                        super.write(buffer, offset, count)
+                        if (cancel) DeviceState.invalidate(context)
+                    }
+                }
+            },
+            delete = { file.delete() },
+        )
+        try {
+            assertEquals(DownloadResult.SAVED, save(kept, false))
+            assertEquals(DownloadResult.FAILED, save(partial, true))
+            assertFalse(partial.exists())
+            assertArrayEquals(bytes, kept.readBytes())
+        } finally {
+            kept.delete()
+            partial.delete()
+        }
+    }
 }

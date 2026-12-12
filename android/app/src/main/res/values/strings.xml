@@ -10,4 +10,5 @@
     <string name="login_first">请先登录 Cloud Mail</string>
     <string name="download_complete">附件已保存</string>
     <string name="download_failed">附件下载失败</string>
+    <string name="download_cleanup_failed">附件未保存完整，请检查保存位置并删除残留文件</string>
 </resources>
