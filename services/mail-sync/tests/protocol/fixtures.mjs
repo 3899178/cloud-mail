@@ -54,12 +54,19 @@ export async function imapFixture(t) {
         } else if (command === 'FETCH' || (command === 'UID' && / UID FETCH |^\S+ UID FETCH /i.test(line))) {
           const isUid = command === 'UID'; const range = line.split(' ')[isUid ? 3 : 2];
           const messages = state.folders.get(selected) || [];
+          // Parse the sequence set once per command, including reversed and wildcard ranges.
+          const max = isUid && range.includes('*') ? messages.reduce((n, m) => Math.max(n, Number(m.uid)), 0) : messages.length;
+          const ranges = range.split(',').map(part => {
+            const [a, b = a] = part.split(':').map(v => v === '*' ? max : Number(v));
+            return [Math.min(a, b), Math.max(a, b)];
+          });
+          const since = line.match(/CHANGEDSINCE (\d+)/);
+          const envelope = /ENVELOPE/i.test(line);
           for (const [index, m] of messages.entries()) {
-            if (m.uid === state.omitFetchUid || (m.uid === state.omitEnvelopeUid && /ENVELOPE/i.test(line))) continue;
+            if (m.uid === state.omitFetchUid || (m.uid === state.omitEnvelopeUid && envelope)) continue;
             const number = isUid ? Number(m.uid) : index + 1;
-            const max = isUid ? Math.max(0, ...messages.map(m => Number(m.uid))) : messages.length;
-            if (!range.split(',').some(part => { const [a, b = a] = part.split(':').map(v => v === '*' ? max : Number(v)); return number >= Math.min(a, b) && number <= Math.max(a, b); })) continue;
-            const since = line.match(/CHANGEDSINCE (\d+)/); if (since && (m.modseq || 1) <= Number(since[1])) continue;
+            if (!ranges.some(([from, to]) => number >= from && number <= to)) continue;
+            if (since && (m.modseq || 1) <= Number(since[1])) continue;
             if (/ENVELOPE/i.test(line)) state.metadataRows++;
             const flags = m.unread ? '' : '\\Seen';
             const parts = [`UID ${m.uid}`, `FLAGS (${flags})`, `INTERNALDATE "${m.internalDate || '27-Oct-2026 12:00:00 +0000'}"`, `RFC822.SIZE ${m.raw.length}`, `ENVELOPE (NIL ${quote(m.subject)} ((NIL NIL "sender" "example.test")) NIL NIL NIL NIL NIL NIL ${quote(`<${m.key}@example.test>`)})`];

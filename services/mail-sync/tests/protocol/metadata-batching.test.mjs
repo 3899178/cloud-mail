@@ -65,3 +65,20 @@ test('streamed metadata still refuses the existing 8MiB catalog byte limit', asy
   const session = await sessionFor(t, imap);
   await assert.rejects(session.snapshot('Archive'), { code: 'CAPACITY_EXCEEDED' });
 });
+
+test('fixture reads sparse UIDs linearly for a single TLS attachment fetch', async t => {
+  const imap = await imapFixture(t);
+  const rows = imap.state.folders.get('Archive');
+  let reads = 0;
+  for (let index = 0; index < 512; index++) {
+    const uid = 4000000000 + index * 2;
+    rows.push({ get uid() { reads++; return uid; }, key: String(uid), subject: 'fixture', raw: wireMime(uid) });
+  }
+  const session = await sessionFor(t, imap);
+  const stream = await session.fetch('Archive', { id: '4000001022' });
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  assert.deepEqual(Buffer.concat(chunks), wireMime(4000001022));
+  t.diagnostic('UID property reads: ' + reads);
+  assert.ok(reads < rows.length * 30, 'one lookup must not rescan every row for each UID');
+});

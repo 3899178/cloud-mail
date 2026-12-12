@@ -1,0 +1,139 @@
+// Opt-in local workload. Both TLS peers share the Node heap. The separate
+// Linux acceptance suite measures the service cgroup with external providers.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture } from './core/helpers.mjs';
+import { imapFixture, wireMime } from './protocol/fixtures.mjs';
+import { openStore } from '../src/core/store.mjs';
+import { createMailService } from '../src/sync/service.mjs';
+import { createProviderRegistry } from '../src/providers/registry.mjs';
+import { createImapSession } from '../src/providers/imap.mjs';
+
+test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal', async t => {
+  const { store: initial, options, tick } = await fixture(t);
+  const providers = new Map();
+  const pairs = [];
+  const oldDate = '01-Jan-2020 12:00:00 +0000';
+  const historical = wireMime('old');
+  const history = Array.from({ length: 10000 }, (_, i) => ({
+    uid: i + 1, key: 'history-' + i, subject: 'history', raw: historical, internalDate: oldDate, unread: false,
+  }));
+  for (let i = 0; i < 5; i++) {
+    const owner = 'u' + i;
+    const provider = await imapFixture(t);
+    providers.set(provider.port, provider);
+    provider.state.condstore = true;
+    provider.state.folders.set('Archive', history.slice());
+    for (let j = 0; j < 10; j++) {
+      const id = owner + '-a' + j;
+      pairs.push([owner, id]);
+      initial.accounts.create(owner, { id, provider: 'imap', address: id + '@example.test' });
+      initial.credentials.set(owner, id, 'protocol', JSON.stringify({
+        password: 'synthetic-only', config: {
+          imap: { host: 'fixture.test', port: provider.port, secure: true },
+          smtp: { host: 'fixture.test', port: 465, secure: true },
+        },
+      }));
+      initial.accounts.setStatus(owner, id, 'active');
+    }
+  }
+  let store = initial;
+  function start() {
+    const registry = createProviderRegistry({ store, sessionFactory: args => {
+      const port = args.config.imap.port;
+      const provider = providers.get(port);
+      return createImapSession({ ...args, clock: options.clock, tlsOptions: { ca: provider.ca },
+        endpointResolver: async () => ({ host: '127.0.0.1', port, servername: 'fixture.test' }) });
+    } });
+    return createMailService({ store, registry, clock: options.clock });
+  }
+  let service = start();
+  const count = field => [...providers.values()].reduce((sum, p) => sum + p.state[field], 0);
+  async function cycle(phase, expectedRows) {
+    tick(30001);
+    const startTime = performance.now();
+    const before = count('metadataRows');
+    const connections = count('connections');
+    await service.scheduler.tick();
+    const fetched = count('metadataRows') - before;
+    const opened = count('connections') - connections;
+    console.log(JSON.stringify({ phase, fetched, opened, ms: Math.round(performance.now() - startTime),
+      peakRssKiB: process.resourceUsage().maxRSS }));
+    for (const pair of pairs) {
+      const account = store.accounts.get(...pair);
+      assert.equal(account.status, 'active', phase + ': ' + account.id + ' ' + account.errorCode);
+    }
+    assert.equal(fetched, expectedRows);
+    assert.ok(opened >= 48);
+  }
+  const list = (owner, accountId) => store.messages.list(owner, { accountId }).items;
+  try {
+    await cycle('baseline', 500000);
+    for (const pair of pairs) {
+      assert.equal(store.sources.catalog(...pair).length, 10000);
+      assert.equal(list(...pair).length, 0);
+    }
+    for (const [i, { state }] of [...providers.values()].entries()) {
+      state.modseq++;
+      for (const folder of ['Archive', 'INBOX', 'Junk', 'Sent', 'Trash', 'Drafts']) {
+        const key = 'u' + i + '-' + folder;
+        state.folders.get(folder).push({ uid: folder === 'Archive' ? 10001 : 1,
+          key, subject: key, internalDate: oldDate, raw: wireMime(key, 'body-' + key), unread: true, modseq: state.modseq });
+      }
+    }
+    await cycle('100 new messages with old dates', 100);
+    const saved = new Map();
+    for (const [owner, id] of pairs) {
+      const items = list(owner, id);
+      assert.deepEqual(items.map(m => m.subject).sort(), [owner + '-Archive', owner + '-INBOX']);
+      for (const item of items) {
+        const full = store.messages.get(owner, item.ref);
+        assert.ok(full.text.includes('body-' + item.subject));
+        assert.equal(full.attachments.length, 1);
+        const file = full.attachments[0].id;
+        assert.deepEqual(await store.attachments.read(owner, item.ref, file), Buffer.from([0, 1, 2, 255]));
+        const other = owner === 'u0' ? 'u1' : 'u0';
+        assert.throws(() => store.messages.get(other, item.ref), { code: 'NOT_FOUND' });
+        await assert.rejects(store.attachments.read(other, item.ref, file), { code: 'NOT_FOUND' });
+        if (item.folder === 'Archive') saved.set(id, { ref: item.ref, file });
+      }
+    }
+    await service.close();
+    store.close();
+    store = openStore(options);
+    service = start();
+    await cycle('reopen SQLite and reconnect', 0);
+    for (const [owner, id] of pairs) {
+      assert.equal(list(owner, id).length, 2);
+      assert.equal(store.messages.get(owner, saved.get(id).ref).attachments[0].id, saved.get(id).file);
+    }
+    for (const { state } of providers.values()) {
+      const moved = state.folders.get('Archive').pop();
+      state.folders.get('Rules').push({ ...moved, uid: 1, unread: false, modseq: ++state.modseq });
+    }
+    await cycle('move and mark read', 50);
+    for (const [owner, id] of pairs) {
+      const { ref, file } = saved.get(id);
+      const message = store.messages.get(owner, ref);
+      assert.equal(message.folder, 'Rules');
+      assert.equal(message.unread, false);
+      assert.equal(message.attachments[0].id, file);
+      assert.equal(list(owner, id).length, 2);
+    }
+    for (const { state } of providers.values()) {
+      state.folders.get('Rules').length = 0;
+      state.modseq++;
+    }
+    await cycle('source deletion', 0);
+    for (const [owner, id] of pairs) {
+      const { ref, file } = saved.get(id);
+      assert.throws(() => store.messages.get(owner, ref), { code: 'NOT_FOUND' });
+      await assert.rejects(store.attachments.read(owner, ref, file), { code: 'NOT_FOUND' });
+      assert.deepEqual(list(owner, id).map(m => m.subject), [owner + '-INBOX']);
+      assert.deepEqual(store.sources.pendingSweeps(owner, id), []);
+    }
+  } finally {
+    await service.close();
+    store.close();
+  }
+});
