@@ -52,7 +52,14 @@ export function createSyncApp({ store, gatewayKey, clock = Date.now, registry, c
       readBody: async () => {
         if (!streaming && c.req.raw.body) {
           const deadline = performance.now() + 15000;
-          body = await work.request(() => boundedBody(c.req.raw, deadline));
+          const request = c.req.raw;
+          try {
+            body = await work.request(() => boundedBody(request, deadline), request.signal);
+          } catch (error) {
+            // A rejected queue entry never acquires a reader to cancel its body.
+            if (!request.bodyUsed) request.body.cancel().catch(() => {});
+            throw error;
+          }
         }
         return body;
       },

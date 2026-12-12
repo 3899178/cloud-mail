@@ -120,7 +120,7 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
         const parsed = await limits.parse(async () => {
           lease.check();
           return parseMime(await session.fetch(c.folder, { ...c.metadata, uidValidity: c.uidValidity }), { signal, stage: chunks => store.attachments.stage(ownerId, accountId, chunks) });
-        });
+        }, lease.signal);
         try {
           lease.check();
           // Identity is durable BEFORE content: failed-sweep moves/deletes remain reconcilable.
@@ -158,7 +158,11 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
       const controller = new AbortController(); controllers.set(key, controller);
       const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
       let work;
-      try { work = lifecycle.run(options.ownerId, options.accountId, lease => limits.reconnect(() => synchronize({ ...options, signal: lease.signal, lease })), { signal, allowPaused: true }); }
+      try {
+        work = lifecycle.run(options.ownerId, options.accountId, lease => limits.reconnect(
+          () => synchronize({ ...options, signal: lease.signal, lease }), lease.signal
+        ), { signal, allowPaused: true });
+      }
       catch (error) { controllers.delete(key); return Promise.reject(error); }
       const promise = work.finally(() => { running.delete(key); controllers.delete(key); });
       running.set(key, promise); return promise;

@@ -199,3 +199,64 @@ test('new OAuth consent supersedes an older exchange and refresh for the same ac
   await assert.rejects(refreshing, { code: 'BUSY' });
   assert.equal((await oauth.auth(owner, a.id)).accessToken, 'current');
 });
+
+test('pause drops queued reconnect and send before unrelated connections finish', async t => {
+  let opens = 0;
+  const { app, a, request, store } = await setup(t, {
+    async open() { opens++; throw Error('unexpected open'); }, async invalidate() {},
+  });
+  const { limits, engine, actions } = app.services;
+  const gate = deferred();
+  const busy = [limits.reconnect(() => gate.promise), limits.reconnect(() => gate.promise)];
+  const pair = { ownerId: owner, accountId: a.id };
+  const pending = Promise.allSettled([
+    engine.syncAccount(pair),
+    actions.execute({ ...pair, kind: 'send', message: { to: ['test@example.test'] } }),
+  ]);
+  const pause = request('/v1/accounts/' + a.id + '/pause');
+  while (store.accounts.get(owner, a.id).status !== 'paused') await turn();
+  try {
+    const result = await Promise.race([pause, turn().then(() => null)]);
+    assert.equal(result?.status, 200);
+    assert.deepEqual((await pending).map(r => r.reason?.code), ['BUSY', 'BUSY']);
+    assert.deepEqual(store.operations.list(owner), []);
+    assert.equal(opens, 0);
+  } finally {
+    gate.resolve();
+    await Promise.all([...busy, pending, pause]);
+    await app.services.close();
+  }
+});
+
+test('unbind drops queued MIME work before another mailbox finishes parsing', async t => {
+  const ready = deferred(), gate = deferred();
+  let fetches = 0;
+  const { app, a, request, store } = await setup(t, {
+    async invalidate() {},
+    async open() { return {
+      folders: async () => [{ id: 'INBOX', kind: 'inbox' }],
+      snapshot: async () => ({ uidValidity: '1', cursor: '1', messages: [
+        { id: '1', key: 'new', receivedAt: a.createdAt + 1, unread: true },
+      ] }),
+      fetch: async () => { fetches++; throw Error('unexpected fetch'); },
+      close: async () => {},
+    }; },
+  });
+  const { limits, engine } = app.services;
+  const parse = limits.parse;
+  const busy = parse(() => gate.promise);
+  limits.parse = (...args) => { ready.resolve(); return parse(...args); };
+  const sync = engine.syncAccount({ ownerId: owner, accountId: a.id });
+  await ready.promise;
+  const remove = request('/v1/accounts/' + a.id, 'DELETE');
+  try {
+    const result = await Promise.race([remove, new Promise(resolve => setTimeout(resolve, 500, null))]);
+    assert.equal(result?.status, 200);
+    assert.equal(store.accounts.list(owner).length, 0);
+    assert.equal(fetches, 0);
+  } finally {
+    gate.resolve();
+    await Promise.all([busy, sync, remove]);
+    await app.services.close();
+  }
+});

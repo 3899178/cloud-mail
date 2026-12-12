@@ -135,3 +135,29 @@ test('replay protection survives reopening the SQLite database', async t => {
     assert.equal((await other.request('/v1/accounts', { headers: { 'x-gateway-assertion': token } })).status, 401);
   } finally { otherStore.close(); }
 });
+
+test('a queued gateway body is cancelled without waiting for either reader', { timeout: 3000 }, async t => {
+  const { app, sign } = await appFixture(t);
+  const limits = app.services.limits;
+  const gate = Promise.withResolvers(), queued = Promise.withResolvers();
+  const busy = [limits.request(() => gate.promise), limits.request(() => gate.promise)];
+  const admit = limits.request;
+  limits.request = (...args) => { queued.resolve(); return admit(...args); };
+  const abort = new AbortController();
+  let cancelled = false;
+  const stream = new ReadableStream({ cancel() { cancelled = true; } });
+  const pending = app.request(new Request('http://localhost/v1/accounts', {
+    method: 'POST', body: stream, duplex: 'half', signal: abort.signal,
+    headers: { 'x-gateway-assertion': await sign('/v1/accounts', { method: 'POST', body: '{}' }) },
+  }));
+  try {
+    await queued.promise;
+    abort.abort();
+    const response = await Promise.race([pending, delay(500, null)]);
+    assert.equal(response?.status, 503);
+    assert.equal(cancelled, true);
+  } finally {
+    gate.resolve();
+    await Promise.all([...busy, pending]);
+  }
+});

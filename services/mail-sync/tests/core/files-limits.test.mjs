@@ -129,3 +129,21 @@ test('restart removes only the interrupted attachment, retaining committed bytes
     assert.deepEqual(reopened.attachments.list(owner, ref), [saved]);
   } finally { reopened.close() }
 });
+
+test('queued cancellation immediately frees capacity and preserves FIFO for other accounts', async () => {
+  const { createWorkLimits } = await foundation('core/limits');
+  const limits = createWorkLimits({ maxQueued: 2 });
+  const gate = Promise.withResolvers();
+  const calls = [];
+  const busy = limits.parse(() => gate.promise);
+  const controller = new AbortController();
+  const cancelled = limits.parse(() => calls.push('cancelled'), controller.signal);
+  const denied = assert.rejects(cancelled, { code: 'BUSY' });
+  const next = limits.parse(() => calls.push('next'));
+  controller.abort();
+  const last = limits.parse(() => calls.push('last'));
+  gate.resolve();
+  await Promise.all([busy, denied, next, last]);
+  assert.deepEqual(calls, ['next', 'last']);
+  await assert.rejects(limits.parse(() => assert.fail('already aborted'), controller.signal), { code: 'BUSY' });
+});

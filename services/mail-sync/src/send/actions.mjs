@@ -74,7 +74,12 @@ export function createActions({ store, registry, limits, uploads, lifecycle = cr
       const group = pending.get(key) || new Set(); pending.set(key, group);
       const entry = { controller }; group.add(entry);
       let work;
-      try { work = lifecycle.run(options.ownerId, options.accountId, lease => limits ? limits.reconnect(() => execute({ ...options, signal: lease.signal, lease })) : execute({ ...options, signal: lease.signal, lease }), { signal }); }
+      try {
+        work = lifecycle.run(options.ownerId, options.accountId, lease => {
+          const submit = () => execute({ ...options, signal: lease.signal, lease });
+          return limits ? limits.reconnect(submit, lease.signal) : submit();
+        }, { signal });
+      }
       catch (error) { group.delete(entry); if (!group.size) pending.delete(key); return Promise.reject(error); }
       entry.promise = work.finally(() => { group.delete(entry); if (!group.size) pending.delete(key); });
       return entry.promise;
