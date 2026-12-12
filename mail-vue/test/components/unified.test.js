@@ -136,6 +136,41 @@ describe('background refresh of a paginated inbox',()=>{
     expect(store.items.map(row=>row.ref)).toEqual(items.slice(0,150).map(row=>row.ref))
     await store.load({append:true});expect(store.items.map(row=>row.ref)).toEqual(items.slice(0,200).map(row=>row.ref))
   })
+  it('does not turn refresh padding into an extra requested page per arrival',async()=>{
+    let items=rows()
+    api.request.mockImplementation(async(path,options)=>result(items,'page',options.query))
+    const store=storeOnly();await store.load()
+    for(let i=1;i<=5;i++){
+      items=[{...message('arrival-'+i),receivedAt:1100+i},...items]
+      const before=api.request.mock.calls.length
+      await store.load({refresh:true})
+      expect(api.request.mock.calls.length-before).toBe(2)
+      expect(store.items.map(row=>row.ref)).toEqual(items.slice(0,100).map(row=>row.ref))
+      expect(store.nextCursor).toBe('page:100')
+    }
+    await store.load({append:true})
+    const oldest=store.items.at(-1).ref
+    items=[{...message('after-append'),receivedAt:1200},...items]
+    await store.load({refresh:true})
+    expect(store.items.some(row=>row.ref===oldest)).toBe(true)
+    expect(store.nextCursor).toBe('page:200')
+    store.setSearch('new scope')
+    await store.load({refresh:true})
+    expect(store.items).toHaveLength(50)
+  })
+  it('retains a selected row from the refresh tail across another arrival',async()=>{
+    let items=rows()
+    api.request.mockImplementation(async(path,options)=>path==='/unified/messages'
+      ?result(items,'page',options.query):{message:{...items[99],text:'Reading'}})
+    const store=storeOnly();await store.load()
+    items.unshift({...message('first'),receivedAt:1100})
+    await store.load({refresh:true})
+    await store.open('mail-99')
+    items.unshift({...message('second'),receivedAt:1101})
+    await store.load({refresh:true})
+    expect(store.items[100].ref).toBe('mail-99')
+    expect(store.detail.text).toBe('Reading')
+  })
   it('removes deleted older rows and revalidates their selected body',async()=>{
     let items=rows(),removed=false
     api.request.mockImplementation(async(path,options)=>{

@@ -9,7 +9,7 @@ const newer = (a,b) => a.receivedAt>b.receivedAt || (a.receivedAt===b.receivedAt
 export const useUnifiedStore = defineStore('unified', {
   // Never persisted: source refs, bodies, upload capabilities and credentials.
   state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false,
-    nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
+    rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
     operation:null, operationError:'', listGeneration:0, detailGeneration:0, operationGeneration:0, accountGeneration:0 }),
   actions: {
     setSearch(text,field='all') {
@@ -23,7 +23,7 @@ export const useUnifiedStore = defineStore('unified', {
     },
     clearMessages() {
       this.listGeneration++; this.detailGeneration++; this.operationGeneration++
-      this.items=[]; this.listChanges=[]; this.detail=null; this.nextCursor=null
+      this.items=[]; this.rangeEnd=null; this.listChanges=[]; this.detail=null; this.nextCursor=null
       this.error=''; this.detailError=''; this.operation=null; this.operationError=''; this.loading=false
       this.incomplete=false; this.resetRequired=false; this.sources={}
     },
@@ -42,7 +42,7 @@ export const useUnifiedStore = defineStore('unified', {
       if(append && (this.loading || !this.nextCursor || this.resetRequired))return
       if(refresh && this.loading)return
       const lease=session.lease(), generation=++this.listGeneration
-      const boundary=refresh && !append && !this.incomplete && !this.resetRequired ? this.items.at(-1) : null
+      const boundary=refresh && !append && !this.incomplete && !this.resetRequired ? this.rangeEnd : null
       const query={source:this.selection.source,limit:50}
       if(this.search.text){query.search=this.search.text;query.searchField=this.search.field}
       if(this.selection.accountId!==null)query.accountId=this.selection.accountId
@@ -88,6 +88,12 @@ export const useUnifiedStore = defineStore('unified', {
           }
         }
         this.items=[...byRef.values()]
+        // Only initial load and explicit pagination extend the requested range.
+        // The last refresh page may include older rows beyond that range.
+        if(!boundary || data.incomplete || data.resetRequired || !this.items.length) {
+          const last=this.items.at(-1)
+          this.rangeEnd=last ? {ref:last.ref,receivedAt:last.receivedAt} : null
+        }
         this.incomplete=!!data.incomplete; this.resetRequired=!!data.resetRequired
         this.sources=data.sources; this.nextCursor=data.resetRequired?null:data.nextCursor
         if(this.detail && !keepPreviousPages) {
@@ -119,6 +125,10 @@ export const useUnifiedStore = defineStore('unified', {
       }
     },
     async open(ref) {
+      const row=this.items.find(item=>item.ref===ref)
+      if(row && this.rangeEnd && newer(this.rangeEnd,row)) {
+        this.rangeEnd={ref:row.ref,receivedAt:row.receivedAt}
+      }
       const lease=session.lease(), generation=++this.detailGeneration
       this.operationGeneration++; this.operation=null; this.operationError=''; this.detail=null; this.detailError=''
       try {
