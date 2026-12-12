@@ -133,3 +133,56 @@ test('catalog byte limit includes separators, multibyte characters and JSON esca
   assert.equal(store.checkpoints.get('alpha', 'shared', 'Archive').cursor, 'exact');
   assert.deepEqual(store.sources.pendingSweeps('alpha', 'shared'), [id]);
 });
+
+test('preparing a catalog snapshots its values without advancing state and permits one commit', async t => {
+  const { store } = await fixture(t);
+  account(store, 'alpha', 'shared');
+  const row = { folder: 'Archive', uidValidity: '1', remoteId: '1', sourceId: 'saved',
+    fingerprint: 'fingerprint', admitted: false, unread: false, receivedAt: 123 };
+  const checkpoint = { folder: 'Archive', uidValidity: '1', cursor: 'saved', baselineAt: 1 };
+  const apply = store.sources.prepareCommit('alpha', 'shared', {
+    catalog: [row], checkpoints: [checkpoint], expectedFolders: ['Archive'],
+  });
+  assert.deepEqual(store.sources.catalog('alpha', 'shared'), []);
+  assert.equal(store.checkpoints.get('alpha', 'shared', 'Archive'), null);
+  assert.deepEqual(store.sources.pendingSweeps('alpha', 'shared'), []);
+  checkpoint.cursor = 'changed';
+  row.sourceId = 'changed';
+  const id = apply();
+  assert.equal(store.sources.catalog('alpha', 'shared')[0].sourceId, 'saved');
+  assert.equal(store.checkpoints.get('alpha', 'shared', 'Archive').cursor, 'saved');
+  assert.throws(apply, { code: 'INCOMPLETE_SWEEP' });
+  assert.deepEqual(store.sources.pendingSweeps('alpha', 'shared'), [id]);
+});
+
+test('prune checks only admitted source IDs when a deleted message shares a folder with 10k historical rows', async t => {
+  const { store } = await fixture(t);
+  account(store, 'alpha', 'shared');
+  ingest(store, 'alpha', 'shared', [mail('gone'), mail('kept')]);
+  const row = (id, admitted) => ({
+    folder: 'Archive', uidValidity: '1', remoteId: id, sourceId: id,
+    fingerprint: id, admitted, receivedAt: 123, unread: false,
+  });
+  const history = Array.from({ length: 10000 }, (_, i) => row('history-' + i, false));
+  const commit = rows => store.sources.commit('alpha', 'shared', {
+    catalog: history.concat(rows), expectedFolders: ['Archive'],
+    checkpoints: [{ folder: 'Archive', uidValidity: '1', cursor: '1', baselineAt: 1 }],
+  });
+  store.sources.prune('alpha', 'shared', commit([row('gone', true), row('kept', true)]));
+  const pending = commit([row('kept', true)]);
+  const db = new DatabaseSync(':memory:');
+  const proto = Object.getPrototypeOf(db.prepare('SELECT 1'));
+  db.close();
+  const all = proto.all;
+  let readRows = 0;
+  proto.all = function (...args) {
+    const rows = all.apply(this, args);
+    if (/FROM source_catalog\b/i.test(this.sourceSQL)) readRows += rows.length;
+    return rows;
+  };
+  try { store.sources.prune('alpha', 'shared', pending); }
+  finally { proto.all = all; }
+  assert.equal(readRows, 1);
+  assert.equal(store.messages.list('alpha').items.length, 1);
+  assert.equal(store.sources.catalog('alpha', 'shared').length, 10001);
+});

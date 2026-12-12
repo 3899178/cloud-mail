@@ -27,10 +27,24 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
       const snapshots = []; const current = []; let metadataBytes = 0;
       const committed = store.sources.catalog(ownerId, accountId);
       const previous = store.sources.identities(ownerId, accountId, committed);
-      const receivedStableIds = new Set(previous.filter(c => c.stableId).map(c => c.stableId));
+      const byFolder = new Map();
+      for (const row of committed) {
+        if (!byFolder.has(row.folder)) byFolder.set(row.folder, []);
+        byFolder.get(row.folder).push(row);
+      }
+      const stable = new Map();
+      const completedIds = new Set();
+      for (const row of previous) {
+        if (row.stableId) stable.set(row.stableId, row);
+        if (row.admitted) completedIds.add(row.sourceId);
+      }
+      const receivedStableIds = new Set(stable.keys());
+      const checkpoints = new Map();
       for (const folder of folders) {
         signal?.throwIfAborted();
-        const snapshot = await session.snapshot(folder.id, { checkpoint: store.checkpoints.get(ownerId, accountId, folder.id), catalog: committed.filter(c => c.folder === folder.id), receivedStableIds, baselineAt: account.createdAt, signal });
+        const checkpoint = store.checkpoints.get(ownerId, accountId, folder.id);
+        checkpoints.set(folder.id, checkpoint);
+        const snapshot = await session.snapshot(folder.id, { checkpoint, catalog: byFolder.get(folder.id) || [], receivedStableIds, baselineAt: account.createdAt, signal });
         if (!Array.isArray(snapshot.messages)) fail('SYNC_FAILED');
         if (snapshot.messages.length + current.length > 20000) fail('CAPACITY_EXCEEDED');
         snapshots.push({ folder, snapshot });
@@ -38,36 +52,59 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
         metadataBytes += Buffer.byteLength(JSON.stringify(snapshot.messages));
         if (metadataBytes > 8 * 1024 * 1024) fail('CAPACITY_EXCEEDED');
       }
-      if (new Set(current.map(location)).size !== current.length) fail('SYNC_FAILED');
-      const currentLocations = new Set(current.map(location));
-      const previousLocations = new Map(previous.map(c => [location(c), c]));
-      const vanished = previous.filter(c => !currentLocations.has(location(c))); const used = new Set();
-      const stable = new Map(previous.filter(c => c.stableId).map(c => [c.stableId, c]));
+      // Use one location key per row for both duplicate detection and matching.
+      const currentLocations = new Map();
+      for (const row of current) currentLocations.set(location(row), row);
+      if (currentLocations.size !== current.length) fail('SYNC_FAILED');
+      const previousLocations = new Map();
       const fingerprintGroups = new Map();
-      for (const c of vanished) { const group = fingerprintGroups.get(c.fingerprint) || []; group.push(c); fingerprintGroups.set(c.fingerprint, group); }
-      const completedIds = new Set(previous.filter(c => c.admitted).map(c => c.sourceId));
-      const checkpoints = new Map(folders.map(f => [f.id, store.checkpoints.get(ownerId, accountId, f.id)]));
+      for (const row of previous) {
+        const key = location(row);
+        if (currentLocations.has(key)) {
+          previousLocations.set(key, row);
+          continue;
+        }
+        // Only disappeared rows are eligible for a one-to-one move. Keep
+        // separate queues to reject ambiguous moves across the bind boundary.
+        let group = fingerprintGroups.get(row.fingerprint);
+        if (!group) {
+          group = { admitted: new Set(), historical: new Set() };
+          fingerprintGroups.set(row.fingerprint, group);
+        }
+        (row.admitted ? group.admitted : group.historical).add(row);
+      }
       const hasBaseline = Boolean(store.sources.baseline(ownerId, accountId));
       const historicalStableIds = new Set(current.filter(c => c.stableId && c.metadata.historical === true).map(c => c.stableId));
-      for (const c of current) {
-        let match = previousLocations.get(location(c));
+      for (const [key, c] of currentLocations) {
+        let match = previousLocations.get(key);
         if (!match && c.stableId) match = stable.get(c.stableId);
         if (!match && c.fingerprint) {
-          const group = fingerprintGroups.get(c.fingerprint) || [];
-          const candidates = group.filter(p => !used.has(location(p)));
-          if (candidates.some(p => p.admitted) && candidates.some(p => !p.admitted)) fail('RESYNC_REQUIRED');
-          match = candidates[0];
+          const group = fingerprintGroups.get(c.fingerprint);
+          if (group) {
+            if (group.admitted.size && group.historical.size) fail('RESYNC_REQUIRED');
+            match = (group.admitted.size ? group.admitted : group.historical).values().next().value;
+          }
         }
-        if (match) { used.add(location(match)); c.sourceId = match.sourceId; c.admitted = match.admitted; c.receivedAt = match.receivedAt; }
-        else {
+        if (match) {
+          const group = fingerprintGroups.get(match.fingerprint);
+          if (group) (match.admitted ? group.admitted : group.historical).delete(match);
+          c.sourceId = match.sourceId; c.admitted = match.admitted; c.receivedAt = match.receivedAt;
+        } else {
           const checkpoint = checkpoints.get(c.folder);
           const reset = checkpoint && checkpoint.uidValidity !== c.uidValidity;
           if ((reset || (!checkpoint && hasBaseline)) && c.receivedAt < account.createdAt) fail('RESYNC_REQUIRED');
           c.admitted = checkpoint ? c.metadata.historical !== true && !historicalStableIds.has(c.stableId) : c.receivedAt >= account.createdAt;
-          c.sourceId = c.stableId ? `s_${digest(c.stableId)}` : `i_${digest(location(c))}`;
+          c.sourceId = c.stableId ? `s_${digest(c.stableId)}` : `i_${digest(key)}`;
         }
       }
-      if (Buffer.byteLength(JSON.stringify(current.map(({ metadata, ...c }) => c))) > 8 * 1024 * 1024) fail('CAPACITY_EXCEEDED');
+      const commit = store.sources.prepareCommit(ownerId, accountId, {
+        catalog: current,
+        expectedFolders: folders.map(f => f.id),
+        checkpoints: snapshots.map(({ folder, snapshot }) => ({
+          folder: folder.id, cursor: String(snapshot.cursor), uidValidity: String(snapshot.uidValidity),
+          baselineAt: account.createdAt, auditAt: snapshot.auditAt,
+        })),
+      });
       const hydrated = new Set();
       for (const c of current.filter(c => c.admitted)) {
         signal?.throwIfAborted();
@@ -75,29 +112,32 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
         let ready = false;
         try { ready = completedIds.has(c.sourceId) && store.sources.ready(ownerId, ref); } catch (e) { if (e.code !== 'NOT_FOUND') throw e; }
         if (ready || hydrated.has(ref)) continue;
-        await limits.parse(async () => {
-          const parsed = await parseMime(await session.fetch(c.folder, { ...c.metadata, uidValidity: c.uidValidity }), { signal, stage: chunks => store.attachments.stage(ownerId, accountId, chunks) });
-          try {
-            lease.check();
-            // Identity is durable BEFORE content: failed-sweep moves/deletes remain reconcilable.
-            store.sources.journal(ownerId, accountId, c);
-            // Retain the previous durable checkpoint until ALL messages/attachments/folders finish.
-            const checkpoint = store.checkpoints.get(ownerId, accountId, c.folder) || { cursor: '' };
-            store.messages.ingest(ownerId, accountId, { folder: c.folder, folderKind: folders.find(f => f.id === c.folder).kind, checkpoint, advanceCheckpoint: false, messages: [{ ...parsed, sourceId: c.sourceId, receivedAt: c.receivedAt, unread: c.unread }] });
-            store.sources.clearContent(ownerId, ref);
-            for (const a of parsed.attachments) await store.attachments.put(ownerId, ref, { filename: a.filename, contentType: a.contentType, chunks: a.staged.chunks() });
-            lease.check();
-            store.sources.complete(ownerId, ref);
-            hydrated.add(ref);
-          } finally { await parsed.cleanup(); }
+        // Keep download and MIME parsing serialized. Once staged, the files
+        // belong to this account and can be persisted outside the parser slot.
+        const parsed = await limits.parse(async () => {
+          lease.check();
+          return parseMime(await session.fetch(c.folder, { ...c.metadata, uidValidity: c.uidValidity }), { signal, stage: chunks => store.attachments.stage(ownerId, accountId, chunks) });
         });
+        try {
+          lease.check();
+          // Identity is durable BEFORE content: failed-sweep moves/deletes remain reconcilable.
+          store.sources.journal(ownerId, accountId, c);
+          // Retain the previous durable checkpoint until ALL messages/attachments/folders finish.
+          const checkpoint = checkpoints.get(c.folder) || { cursor: '' };
+          store.messages.ingest(ownerId, accountId, { folder: c.folder, folderKind: folders.find(f => f.id === c.folder).kind, checkpoint, advanceCheckpoint: false, messages: [{ ...parsed, sourceId: c.sourceId, receivedAt: c.receivedAt, unread: c.unread }] });
+          store.sources.clearContent(ownerId, ref);
+          for (const a of parsed.attachments) await store.attachments.put(ownerId, ref, { filename: a.filename, contentType: a.contentType, chunks: a.staged.chunks() });
+          lease.check();
+          store.sources.complete(ownerId, ref);
+          hydrated.add(ref);
+        } finally { await parsed.cleanup(); }
       }
       // Real adapters revalidate inventories to refuse deletion after a mid-sweep folder change.
       for (const { folder, snapshot } of snapshots) if (session.validateSnapshot && !await session.validateSnapshot(folder.id, snapshot)) fail('SYNC_FAILED');
       const finalFolders = (await session.folders()).filter(f => normal.has(f.kind)).map(f => f.id).sort();
       if (JSON.stringify(finalFolders) !== JSON.stringify(folders.map(f => f.id).sort())) fail('SYNC_FAILED');
       lease.check();
-      store.sources.commit(ownerId, accountId, { catalog: current, expectedFolders: folders.map(f => f.id), checkpoints: snapshots.map(({ folder, snapshot }) => ({ folder: folder.id, cursor: String(snapshot.cursor), uidValidity: String(snapshot.uidValidity), baselineAt: account.createdAt, auditAt: snapshot.auditAt })) });
+      commit();
       for (const pending of store.sources.pendingSweeps(ownerId, accountId)) store.sources.prune(ownerId, accountId, pending);
       if (store.accounts.get(ownerId, accountId).status === 'paused') return store.accounts.get(ownerId, accountId);
       return store.accounts.setStatus(ownerId, accountId, 'active');

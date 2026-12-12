@@ -31,7 +31,10 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
     },
     complete(who, ref) { messageRow(who, ref); run('INSERT INTO message_ready VALUES(?,?) ON CONFLICT DO NOTHING', who, ref); },
     clearContent(who, ref) { messageRow(who, ref); attachments.removeMessageFiles(who, ref); run('DELETE FROM message_ready WHERE owner_id=? AND ref=?', who, ref); },
-    commit(who, accountId, { catalog, checkpoints, expectedFolders }) {
+    commit(who, accountId, input) {
+      return this.prepareCommit(who, accountId, input)();
+    },
+    prepareCommit(who, accountId, { catalog, checkpoints, expectedFolders }) {
       accountRow(who, accountId);
       if (!Array.isArray(catalog) || catalog.length > 20000 || !Array.isArray(checkpoints) || checkpoints.length > 200 || !Array.isArray(expectedFolders) || !expectedFolders.length) fail('INVALID_INPUT');
       const expected = new Set(expectedFolders.map(f => text(f, 1024)));
@@ -52,43 +55,51 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
         if (c.admitted) present.add(c.sourceId);
         return { location: JSON.stringify([c.folder, c.uidValidity, c.remoteId]), value, sourceId: c.sourceId, admitted: c.admitted, folder: c.folder, unread: c.unread };
       });
-      const sweepId = randomUUID();
-      transaction(() => {
-        const previous = new Map();
-        for (const row of all('SELECT location,value FROM source_catalog WHERE owner_id=? AND account_id=?', who, accountId)) {
-          previous.set(row.location, row.value);
-        }
-        const partial = new Set(all('SELECT source_id FROM hydration_journal WHERE owner_id=? AND account_id=?', who, accountId).map(r => r.source_id));
-        const deleted = new Set();
-        // Committed identities override incomplete hydration, including historical entries.
-        function considerOld({ sourceId, admitted }) {
-          partial.delete(sourceId);
-          if (admitted && !present.has(sourceId)) deleted.add(refFor(accountId, sourceId));
-        }
-        for (const c of clean) {
-          const { location, value } = c;
-          const old = previous.get(location);
-          const changed = old !== value;
-          if (old !== undefined) considerOld(changed ? JSON.parse(old) : c);
-          previous.delete(location);
-          if (changed) run('INSERT INTO source_catalog VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,location) DO UPDATE SET value=excluded.value', who, accountId, location, value);
-          if (c.admitted) run('UPDATE messages SET unread=?,folder=? WHERE owner_id=? AND ref=? AND (unread<>? OR folder<>?)', Number(c.unread), c.folder, who, refFor(accountId, c.sourceId), Number(c.unread), c.folder);
-        }
-        for (const [location, value] of previous) {
-          considerOld(JSON.parse(value));
-          run('DELETE FROM source_catalog WHERE owner_id=? AND account_id=? AND location=?', who, accountId, location);
-        }
-        for (const id of partial) if (!present.has(id)) deleted.add(refFor(accountId, id));
-        for (const c of checkpoints) {
-          text(c.folder, 1024); text(c.cursor, 8192, true); text(c.uidValidity, 128); integer(c.baselineAt);
-          if (c.auditAt !== undefined) integer(c.auditAt);
-          run('INSERT INTO checkpoints VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET value=excluded.value', who, accountId, c.folder, JSON.stringify({ cursor: c.cursor, uidValidity: c.uidValidity, baselineAt: c.baselineAt, ...(c.auditAt !== undefined ? { auditAt: c.auditAt } : {}) }));
-        }
-        run('INSERT INTO completed_sweeps VALUES(?,?,?,?)', who, accountId, sweepId, JSON.stringify([...deleted]));
-        run('INSERT INTO sync_baselines VALUES(?,?,?) ON CONFLICT DO NOTHING', who, accountId, accountRow(who, accountId).created_at);
-        run('DELETE FROM hydration_journal WHERE owner_id=? AND account_id=?', who, accountId);
-      });
-      return sweepId;
+      // Freeze the validated rows before fetching bodies. Persist them only
+      // after all attachments and the final inventory checks have succeeded.
+      const savedCheckpoints = checkpoints.map(c => ({ ...c }));
+      let applied = false;
+      return () => {
+        if (applied) fail('INCOMPLETE_SWEEP');
+        applied = true;
+        const sweepId = randomUUID();
+        transaction(() => {
+          const previous = new Map();
+          for (const row of all('SELECT location,value FROM source_catalog WHERE owner_id=? AND account_id=?', who, accountId)) {
+            previous.set(row.location, row.value);
+          }
+          const partial = new Set(all('SELECT source_id FROM hydration_journal WHERE owner_id=? AND account_id=?', who, accountId).map(r => r.source_id));
+          const deleted = new Set();
+          // Committed identities override incomplete hydration, including historical entries.
+          function considerOld({ sourceId, admitted }) {
+            partial.delete(sourceId);
+            if (admitted && !present.has(sourceId)) deleted.add(refFor(accountId, sourceId));
+          }
+          for (const c of clean) {
+            const { location, value } = c;
+            const old = previous.get(location);
+            const changed = old !== value;
+            if (old !== undefined) considerOld(changed ? JSON.parse(old) : c);
+            previous.delete(location);
+            if (changed) run('INSERT INTO source_catalog VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,location) DO UPDATE SET value=excluded.value', who, accountId, location, value);
+            if (c.admitted) run('UPDATE messages SET unread=?,folder=? WHERE owner_id=? AND ref=? AND (unread<>? OR folder<>?)', Number(c.unread), c.folder, who, refFor(accountId, c.sourceId), Number(c.unread), c.folder);
+          }
+          for (const [location, value] of previous) {
+            considerOld(JSON.parse(value));
+            run('DELETE FROM source_catalog WHERE owner_id=? AND account_id=? AND location=?', who, accountId, location);
+          }
+          for (const id of partial) if (!present.has(id)) deleted.add(refFor(accountId, id));
+          for (const c of savedCheckpoints) {
+            text(c.folder, 1024); text(c.cursor, 8192, true); text(c.uidValidity, 128); integer(c.baselineAt);
+            if (c.auditAt !== undefined) integer(c.auditAt);
+            run('INSERT INTO checkpoints VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET value=excluded.value', who, accountId, c.folder, JSON.stringify({ cursor: c.cursor, uidValidity: c.uidValidity, baselineAt: c.baselineAt, ...(c.auditAt !== undefined ? { auditAt: c.auditAt } : {}) }));
+          }
+          run('INSERT INTO completed_sweeps VALUES(?,?,?,?)', who, accountId, sweepId, JSON.stringify([...deleted]));
+          run('INSERT INTO sync_baselines VALUES(?,?,?) ON CONFLICT DO NOTHING', who, accountId, accountRow(who, accountId).created_at);
+          run('DELETE FROM hydration_journal WHERE owner_id=? AND account_id=?', who, accountId);
+        });
+        return sweepId;
+      };
     },
     // Exact completed-sweep capability gates explicitly captured tenant-owned deletion targets.
     prune(who, accountId, sweepId) {
@@ -96,7 +107,14 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
       const sweep = get('SELECT targets FROM completed_sweeps WHERE owner_id=? AND account_id=? AND id=?', who, accountId, sweepId);
       if (!sweep) fail('INCOMPLETE_SWEEP');
       const targets = JSON.parse(sweep.targets);
-      const present = targets.length ? new Set(this.catalog(who, accountId).filter(c => c.admitted).map(c => refFor(accountId, c.sourceId))) : null;
+      // Recheck current membership for delayed sweeps, without materializing
+      // the entire pre-binding history or its message metadata in JS.
+      const present = new Set();
+      if (targets.length) {
+        const active = all(`SELECT json_extract(value, '$.sourceId') AS sourceId FROM source_catalog
+          WHERE owner_id=? AND account_id=? AND json_extract(value, '$.admitted')=1`, who, accountId);
+        for (const row of active) present.add(refFor(accountId, row.sourceId));
+      }
       for (const ref of targets) {
         if (present.has(ref)) continue;
         const row = get('SELECT account_id FROM messages WHERE owner_id=? AND ref=?', who, ref);

@@ -139,3 +139,80 @@ test('storage exhaustion pauses ingestion and preserves already retained mail', 
   assert.equal(result.status, 'paused'); assert.equal(result.errorCode, 'STORAGE_FULL');
   assert.equal(store.messages.get(owner, before.ref).subject, 'retained'); assert.deepEqual(store.checkpoints.get(owner, a.id, 'INBOX'), checkpoint);
 });
+
+test('a slow attachment write releases the single parser for another tenant without advancing its own checkpoint', async t => {
+  const { store } = await fixture(t);
+  const a = account(store);
+  account(store, 'other', a.id);
+  const p = providerFixture();
+  p.state.data.set('INBOX', [{ id: '1', key: 'new', receivedAt: a.createdAt + 1, unread: true, attachment: true }]);
+  const sync = await engine({ store, registry: p.registry });
+  const put = store.attachments.put;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  store.attachments.put = async (who, ...args) => {
+    if (who === owner) { entered.resolve(); await release.promise; }
+    return put(who, ...args);
+  };
+  const first = sync.syncAccount({ ownerId: owner, accountId: a.id });
+  await Promise.race([entered.promise, first.then(() => assert.fail('did not reach attachment write'))]);
+  const second = sync.syncAccount({ ownerId: 'other', accountId: a.id });
+  let timer;
+  try {
+    const result = await Promise.race([second, new Promise(resolve => { timer = setTimeout(() => resolve(null), 3000); })]);
+    assert.equal(result?.status, 'active');
+    assert.equal(store.checkpoints.get(owner, a.id, 'INBOX'), null);
+    assert.equal(store.messages.list('other').items.length, 1);
+  } finally {
+    clearTimeout(timer);
+    release.resolve();
+    await Promise.all([first, second]);
+  }
+  assert.equal(store.checkpoints.get(owner, a.id, 'INBOX').cursor, 'end');
+  for (const who of [owner, 'other']) {
+    const { ref } = store.messages.list(who).items[0];
+    const [file] = store.attachments.list(who, ref);
+    assert.deepEqual(await store.attachments.read(who, ref, file.id), Buffer.from([0, 1, 2, 255]));
+  }
+});
+
+test('a catalog that exceeds the byte budget only after normalization stops before fetching any body', async t => {
+  const { store } = await fixture(t);
+  const a = account(store);
+  const p = providerFixture();
+  const rows = Array.from({ length: 1300 }, (_, i) => ({
+    id: String(i + 1), key: 'new', receivedAt: a.createdAt + 1, unread: true, messageId: 'x'.repeat(6300),
+  }));
+  assert.ok(Buffer.byteLength(JSON.stringify(rows)) < 8 * 1024 * 1024);
+  p.state.data.set('INBOX', rows);
+  let fetched = 0;
+  const registry = { open: async () => ({ ...await p.registry.open(), fetch() { fetched++; throw Error(); } }) };
+  const sync = await engine({ store, registry });
+  const result = await sync.syncAccount({ ownerId: owner, accountId: a.id });
+  assert.equal(result.errorCode, 'CAPACITY_EXCEEDED');
+  assert.equal(fetched, 0);
+  assert.equal(store.checkpoints.get(owner, a.id, 'INBOX'), null);
+  assert.equal(store.sources.baseline(owner, a.id), null);
+});
+
+test('ambiguous moves across the binding boundary pause until a stable identity resolves the duplicate', async t => {
+  const { store } = await fixture(t);
+  const a = account(store);
+  const p = providerFixture();
+  const sync = await engine({ store, registry: p.registry });
+  const historical = { id: '1', key: 'old', fingerprint: 'same', receivedAt: a.createdAt - 1, unread: false };
+  const recent = { id: '2', key: 'new', fingerprint: 'same', receivedAt: a.createdAt + 1, unread: true, stableId: 'known' };
+  p.state.data.set('INBOX', [historical, recent]);
+  const run = () => sync.syncAccount({ ownerId: owner, accountId: a.id });
+  assert.equal((await run()).status, 'active');
+  const original = store.messages.list(owner).items[0].ref;
+  p.state.data.set('INBOX', []);
+  p.state.data.set('Archive', [{ ...historical, id: '3' }]);
+  assert.equal((await run()).errorCode, 'RESYNC_REQUIRED');
+  assert.equal(store.messages.get(owner, original).folder, 'INBOX');
+  store.accounts.setStatus(owner, a.id, 'active');
+  p.state.data.set('Archive', [{ ...recent, id: '4' }, { ...historical, id: '3' }]);
+  assert.equal((await run()).status, 'active');
+  assert.deepEqual(store.messages.list(owner).items.map(item => item.ref), [original]);
+  assert.equal(store.messages.get(owner, original).folder, 'Archive');
+});
