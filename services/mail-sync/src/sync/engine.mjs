@@ -10,9 +10,12 @@ const location = c => JSON.stringify([c.folder, c.uidValidity, c.remoteId]);
 const digest = value => createHash('sha256').update(value).digest('hex');
 export function createSyncEngine({ store, registry, limits = createWorkLimits(), lifecycle = createAccountLifecycle({ store }) }) {
   const running = new Map(); const controllers = new Map();
-  async function synchronize({ ownerId, accountId, signal, lease }) {
+  async function synchronize({ ownerId, accountId, signal, lease, scheduled }) {
     const account = store.accounts.get(ownerId, accountId);
     if (account.status === 'paused') return account;
+    // The reconnect queue can outlive a login. Preserve explicit binding and
+    // reauthorization checks while refusing stale background work.
+    if (scheduled && !['active', 'connecting', 'error'].includes(account.status)) return account;
     store.accounts.setStatus(ownerId, accountId, 'connecting');
     let session;
     try {

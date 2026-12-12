@@ -60,3 +60,50 @@ test('another tenant receives a new IMAP message while a connection is waiting',
     await service.close();
   }
 });
+
+test('a freed connection delivers queued IMAP mail before another poll reconnects', { timeout: 15000 }, async t => {
+  const { store, options } = await fixture(t);
+  const server = await imapFixture(t);
+  const first = Promise.withResolvers();
+  const stalled = Promise.withResolvers();
+  const id = 'shared';
+  const register = owner => {
+    store.accounts.create(owner, { id, address: owner + '@example.test', provider: 'imap' });
+    store.credentials.set(owner, id, 'protocol', JSON.stringify({ password: 'synthetic-only', config: {
+      imap: { host: 'fixture.test', port: server.port, secure: true }, smtp: { host: 'fixture.test', port: 465, secure: true },
+    } }));
+    store.accounts.setStatus(owner, id, 'active');
+  };
+  const registry = createProviderRegistry({ store, sessionFactory: async args => {
+    if (args.account.address === 'a@example.test') await first.promise;
+    if (args.account.address === 'b@example.test') await stalled.promise;
+    return createImapSession({ ...args, clock: options.clock, tlsOptions: { ca: server.ca },
+      endpointResolver: async () => ({ host: '127.0.0.1', port: server.port, servername: 'fixture.test' }) });
+  } });
+  const service = createMailService({ store, registry, clock: options.clock });
+  try {
+    register('c');
+    await service.engine.syncAccount({ ownerId: 'c', accountId: id });
+    assert.ok(store.checkpoints.get('c', id, 'INBOX'));
+    store.accounts.setStatus('c', id, 'paused');
+    register('a');
+    const initial = service.scheduler.tick();
+    register('b');
+    store.accounts.setStatus('c', id, 'active');
+    server.state.folders.get('INBOX').push({ uid: 1, key: 'queued', subject: 'queued', raw: wireMime('queued'), unread: true });
+    const overlapping = service.scheduler.tick();
+    first.resolve();
+    await initial;
+    await service.scheduler.tick();
+    assert.equal(store.accounts.get('b', id).status, 'connecting');
+    assert.deepEqual(store.messages.list('c').items.map(row => row.subject), ['queued']);
+    stalled.resolve();
+    await overlapping;
+    assert.equal(store.messages.list('c').items.length, 1);
+    assert.equal(store.accounts.get('b', id).status, 'active');
+  } finally {
+    first.resolve();
+    stalled.resolve();
+    await service.close();
+  }
+});

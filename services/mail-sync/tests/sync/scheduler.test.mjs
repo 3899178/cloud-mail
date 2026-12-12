@@ -91,3 +91,98 @@ test('overlapping polls reserve queued accounts and shutdown drains both workers
   await scheduler.tick();
   assert.equal(calls.length, 4);
 });
+
+test('an idle slot takes queued mailboxes from a different poll while its provider is stalled', async t => {
+  const { createScheduler } = await import('../../src/sync/scheduler.mjs');
+  const accounts = Array.from({ length: 50 }, (_, i) => ({
+    ownerId: 'owner-' + Math.floor(i / 10), accountId: String(i % 10), status: 'active',
+  }));
+  let available = 1;
+  const first = Promise.withResolvers();
+  const slow = Promise.withResolvers();
+  const calls = [];
+  let active = 0, peak = 0;
+  const scheduler = createScheduler({
+    clock: () => 0,
+    store: { accounts: { scheduled: () => accounts.slice(0, available) } },
+    engine: { async syncAccount({ ownerId, accountId }) {
+      peak = Math.max(peak, ++active);
+      calls.push([ownerId, accountId]);
+      if (calls.length === 1) await first.promise;
+      else if (calls.length === 2) await slow.promise;
+      active--;
+    } },
+  });
+  t.after(async () => { first.resolve(); slow.resolve(); await scheduler.close(); });
+  const initial = scheduler.tick();
+  available = 50;
+  const overlapping = scheduler.tick();
+  assert.equal(calls.length, 2);
+  first.resolve();
+  await initial;
+  await scheduler.tick();
+  assert.equal(calls.length, 50);
+  assert.equal(active, 1);
+  assert.equal(peak, 2);
+  assert.equal(new Set(calls.map(pair => JSON.stringify(pair))).size, 50);
+  slow.resolve();
+  await overlapping;
+  await scheduler.tick();
+  assert.equal(calls.length, 50);
+});
+
+test('an overlapping poll drops a queued mailbox that now requires login', async t => {
+  const { createScheduler } = await import('../../src/sync/scheduler.mjs');
+  const accounts = ['first','slow','expired','ready'].map(accountId => ({ ownerId: 'a', accountId, status: 'active' }));
+  const first = Promise.withResolvers(), slow = Promise.withResolvers();
+  const calls = [];
+  let count = 1;
+  const scheduler = createScheduler({
+    clock: () => 0,
+    store: { accounts: { scheduled: () => accounts.slice(0, count).map(a => ({ ...a })) } },
+    engine: { async syncAccount({ accountId }) {
+      calls.push(accountId);
+      if (accountId === 'first') await first.promise;
+      if (accountId === 'slow') await slow.promise;
+    } },
+  });
+  t.after(async () => { first.resolve(); slow.resolve(); await scheduler.close(); });
+  const initial = scheduler.tick();
+  count = accounts.length;
+  const overlapping = scheduler.tick();
+  accounts[2].status = 'needs-auth';
+  first.resolve();
+  await initial;
+  await scheduler.tick();
+  slow.resolve();
+  await overlapping;
+  assert.deepEqual(calls, ['first','slow','ready']);
+  accounts[2].status = 'active';
+  await scheduler.tick();
+  assert.deepEqual(calls, ['first','slow','ready','expired']);
+});
+
+test('scheduled reconnect admission rechecks eligibility after waiting for a slot', async t => {
+  const { fixture, account, owner } = await import('../core/helpers.mjs');
+  const { createScheduler } = await import('../../src/sync/scheduler.mjs');
+  const { createSyncEngine } = await import('../../src/sync/engine.mjs');
+  const { store } = await fixture(t);
+  const { id } = account(store);
+  let attempts = 0;
+  for (const status of ['needs-auth', 'pending']) {
+    store.accounts.setStatus(owner, id, 'active');
+    const engine = createSyncEngine({
+      store,
+      limits: { reconnect(task) {
+        store.accounts.setStatus(owner, id, status);
+        return task();
+      } },
+      registry: { async open() { attempts++; throw new Error('unexpected connection'); } },
+    });
+    const scheduler = createScheduler({ store, engine });
+    await scheduler.tick();
+    await scheduler.close();
+    assert.equal(attempts, 0);
+    assert.equal(store.accounts.get(owner, id).status, status);
+  }
+});
