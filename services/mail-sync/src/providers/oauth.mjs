@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { fail } from '../../../../shared/unified-mail/index.mjs';
+import { mailConfig } from './imap.mjs';
 import { text } from '../core/validation.mjs';
 import { createAccountLifecycle } from '../core/lifecycle.mjs';
 
@@ -14,6 +15,7 @@ async function boundedJson(response) {
 }
 export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = fetch, lifecycle = createAccountLifecycle({ store }) }) {
   const refreshing = new Map();
+  const exchanging = new Map();
   function config(provider) {
     const client = clients[provider]; const p = providers[provider];
     if (!client || !p) fail('AUTH_REQUIRED');
@@ -39,6 +41,7 @@ export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = f
       const account = store.accounts.get(ownerId, accountId); const c = config(account.provider);
       const verifier = randomBytes(32).toString('base64url');
       const state = store.oauthStates.create(ownerId, accountId, { verifier, provider: account.provider, redirectUri: c.redirectUri });
+      exchanging.delete(JSON.stringify([ownerId, accountId]));
       const url = new URL(c.authorize);
       url.search = new URLSearchParams({ client_id: c.clientId, redirect_uri: c.redirectUri, response_type: 'code', scope: c.scope, state, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', ...(account.provider === 'gmail' ? { access_type: 'offline', prompt: 'consent' } : {}) }).toString();
       return { authorizationUrl: url.href, expiresIn: 600 };
@@ -48,10 +51,18 @@ export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = f
       text(code, 8192);
       const { accountId, value } = store.oauthStates.consume(ownerId, state);
       if (store.accounts.get(ownerId, accountId).provider !== value.provider) fail('UNAUTHORIZED');
-      const token = await exchange(value.provider, { grant_type: 'authorization_code', code, code_verifier: value.verifier, redirect_uri: value.redirectUri }, {}, lease.signal);
-      lease.check();
-      store.credentials.set(ownerId, accountId, 'oauth', JSON.stringify(token));
-      return { accountId };
+      const key = JSON.stringify([ownerId, accountId]);
+      const attempt = Symbol();
+      exchanging.set(key, attempt);
+      try {
+        const token = await exchange(value.provider, { grant_type: 'authorization_code', code, code_verifier: value.verifier, redirect_uri: value.redirectUri }, {}, lease.signal);
+        lease.check();
+        if (exchanging.get(key) !== attempt) fail('UNAUTHORIZED');
+        store.credentials.replaceProtocol(ownerId, accountId, { authType: 'oauth', config: mailConfig(value.provider) }, token);
+        return { accountId };
+      } finally {
+        if (exchanging.get(key) === attempt) exchanging.delete(key);
+      }
     },
     async auth(ownerId, accountId, lease) {
       const account = store.accounts.get(ownerId, accountId);
@@ -60,8 +71,11 @@ export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = f
       const task = (async () => {
         let token; try { token = JSON.parse(store.credentials.get(ownerId, accountId, 'oauth')); } catch { fail('AUTH_REQUIRED'); }
         if (token.expiresAt <= clock() + 60000) {
+          const previous = token;
           token = await exchange(account.provider, { grant_type: 'refresh_token', refresh_token: token.refreshToken }, token, lease.signal);
           lease.check();
+          // A completed consent may supersede an older in-flight refresh.
+          if (store.credentials.get(ownerId, accountId, 'oauth') !== JSON.stringify(previous)) fail('BUSY');
           store.credentials.set(ownerId, accountId, 'oauth', JSON.stringify(token));
         }
         return { type: 'OAuth2', user: account.address, accessToken: token.accessToken };

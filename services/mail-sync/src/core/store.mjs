@@ -82,6 +82,15 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
     },
   };
   const credentials = {
+    replaceProtocol(who, id, protocol, token) {
+      return transaction(() => {
+        this.set(who, id, 'protocol', JSON.stringify(protocol));
+        if (token) this.set(who, id, 'oauth', JSON.stringify(token));
+        else run("DELETE FROM credentials WHERE owner_id=? AND account_id=? AND kind='oauth'", who, id);
+        run('DELETE FROM oauth_states WHERE owner_id=? AND account_id=?', who, id);
+        return accounts.setStatus(who, id, 'pending');
+      });
+    },
     set(who, id, kind, value) {
       accountRow(who, id); identifier(kind);
       const envelope = vault.seal(who, id, kind, value);

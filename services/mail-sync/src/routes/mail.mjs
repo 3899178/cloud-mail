@@ -24,11 +24,15 @@ export function mountMailRoutes(app, { store, service, callbackGatewayOwner = 'o
   });
   app.put('/v1/accounts/:id/credentials', async c => {
     const account = store.accounts.get(owner(c), c.req.param('id')); const value = protocol(account.provider, account.address, json(c));
+    // Legacy browsers send a preliminary OAuth PUT. Keep the existing
+    // connection intact until the authorization code has been exchanged.
+    if (value.authType === 'oauth') {
+      return service.lifecycle.run(owner(c), account.id, () => c.json({ account }));
+    }
     return service.lifecycle.transition(owner(c), account.id, { commit: async () => {
       try { await service.uploads.clearAccount(owner(c), account.id); }
       finally { await service.registry.invalidate(owner(c), account.id); }
-      store.credentials.set(owner(c), account.id, 'protocol', JSON.stringify(value));
-      return c.json({ account: store.accounts.setStatus(owner(c), account.id, 'pending') });
+      return c.json({ account: store.credentials.replaceProtocol(owner(c), account.id, value) });
     } });
   });
   app.post('/v1/accounts/:id/connect', async c => c.json({ account: await service.engine.syncAccount({ ownerId: owner(c), accountId: c.req.param('id'), signal: c.req.raw.signal }) }));
@@ -53,7 +57,7 @@ export function mountMailRoutes(app, { store, service, callbackGatewayOwner = 'o
   app.post('/v1/accounts/:id/oauth/start', async c => {
     return service.lifecycle.run(owner(c), c.req.param('id'), async lease => {
       const account = store.accounts.get(owner(c), c.req.param('id')); const result = await service.oauth.start(owner(c), account.id); lease.check();
-      store.credentials.set(owner(c), account.id, 'protocol', JSON.stringify({ authType: 'oauth', config: mailConfig(account.provider) })); return c.json(result);
+      return c.json(result);
     });
   });
   app.post('/v1/accounts/:id/proton/start', async c => {

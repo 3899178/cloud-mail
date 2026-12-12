@@ -22,6 +22,8 @@
       <label>邮箱地址<input v-model.trim="form.address" :disabled="busy || !!editing" type="email" required maxlength="320" /></label>
       <p v-if="form.provider==='school'" class="hint">学校邮箱请使用学校公布的 IMAP/SMTP 主机和授权方式，不猜测服务器地址。</p>
       <label v-if="['gmail','outlook'].includes(form.provider)">授权方式<select v-model="form.authType" :disabled="busy" @change="resetConnection"><option value="oauth">官方 OAuth</option><option v-if="form.provider==='gmail'" value="password">应用专用密码</option></select></label>
+      <p v-if="form.provider==='gmail' && form.authType==='oauth'" class="hint">官方授权需要本站配置 Google 应用。若授权无法启动，可切换到“应用专用密码”。</p>
+      <p v-if="form.provider==='gmail' && form.authType==='password'" class="hint">请填写 Google 账号生成的应用专用密码，勿填写日常登录密码。</p>
       <template v-if="form.provider!=='proton' && form.authType!=='oauth'">
         <label>登录用户名（可选）<input :disabled="busy" v-model.trim="form.user" autocomplete="off" /></label>
         <label>授权码 / 应用专用密码<input :disabled="busy" v-model="form.password" type="password" autocomplete="new-password" required /></label>
@@ -95,7 +97,7 @@ async function submit(){
   try{
     let account=editing.value
     if(!account){const data=await request('/external/accounts',{method:'POST',body:{provider,address:form.address,...(provider==='proton'?{}:{credentials:credentials()})},signal:lease.signal});check();account=data.account;editing.value=account}
-    else if(provider!=='proton'){await request(`/external/accounts/${encodeURIComponent(account.id)}/credentials`,{method:'PUT',body:credentials(),signal:lease.signal});check()}
+    else if(provider!=='proton' && authType!=='oauth'){await request(`/external/accounts/${encodeURIComponent(account.id)}/credentials`,{method:'PUT',body:credentials(),signal:lease.signal});check()}
     if(provider==='proton'){
       const body=challenge.value?{state:challenge.value.state,...(challenge.value.step==='totp'?{code:form.code}:{mailboxPassword:form.mailboxPassword})}:{password:form.password,...(form.mailboxPassword?{mailboxPassword:form.mailboxPassword}:{})}
       const result=await request(`/external/accounts/${encodeURIComponent(account.id)}/proton/${challenge.value?'complete':'start'}`,{method:'POST',body,signal:lease.signal});check();form.password='';form.mailboxPassword='';form.code=''

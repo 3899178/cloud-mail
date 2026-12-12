@@ -124,3 +124,78 @@ test('download is bounded/backpressured, rejects a third active transfer, and ca
   const abort = new AbortController(); const disconnected = await request(path, 'GET', undefined, abort.signal); abort.abort(); await turn();
   await disconnected.body.cancel().catch(() => {}); const final = await request(path, 'GET'); assert.equal(final.status, 200); await final.body.cancel();
 });
+
+test('OAuth intent, cancellation, and failed exchange preserve an active Gmail password binding', async t => {
+  const { store, app, request } = await setup(t, { async invalidate() {} });
+  const a = store.accounts.create(owner, { id: 'google-active', provider: 'gmail', address: 'fixture@example.test' });
+  const path = '/v1/accounts/' + a.id;
+  const password = JSON.stringify({ authType: 'password', password: 'fixture-only' });
+  store.credentials.set(owner, a.id, 'protocol', password);
+  store.accounts.setStatus(owner, a.id, 'active');
+  let success = false;
+  app.services.oauth = createOAuth({
+    store, lifecycle: app.services.lifecycle,
+    clients: { gmail: { clientId: 'test', clientSecret: 'fixture', redirectUri: 'https://mail.example.test/callback' } },
+    fetcher: async () => success
+      ? Response.json({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600 })
+      : Response.json({ error: 'invalid_grant' }, { status: 400 }),
+  });
+  const check = () => {
+    assert.equal(store.accounts.get(owner, a.id).status, 'active');
+    assert.equal(store.credentials.get(owner, a.id, 'protocol'), password);
+    assert.throws(() => store.credentials.get(owner, a.id, 'oauth'), { code: 'NOT_FOUND' });
+  };
+  const start = async () => {
+    const result = await (await request(path + '/oauth/start')).json();
+    return new URL(result.authorizationUrl).searchParams.get('state');
+  };
+  // Previously deployed clients send this PUT before requesting the consent URL.
+  assert.equal((await request(path + '/credentials', 'PUT', { authType: 'oauth' })).status, 200);
+  check();
+  const cancelled = await start();
+  check();
+  const failed = await start();
+  assert.throws(() => app.services.oauth.resolve(cancelled), { code: 'UNAUTHORIZED' });
+  await assert.rejects(app.services.oauth.complete(owner, { state: failed, code: 'bad' }), { code: 'AUTH_REQUIRED' });
+  check();
+  const stale = await start();
+  await request(path + '/credentials', 'PUT', { authType: 'password', password: 'new-fixture' });
+  assert.throws(() => app.services.oauth.resolve(stale), { code: 'UNAUTHORIZED' });
+  success = true;
+  const state = await start();
+  await app.services.oauth.complete(owner, { state, code: 'valid' });
+  const protocol = JSON.parse(store.credentials.get(owner, a.id, 'protocol'));
+  assert.equal(protocol.authType, 'oauth');
+  assert.equal(protocol.password, undefined);
+  assert.equal(protocol.config.imap.host, 'imap.gmail.com');
+  assert.equal(JSON.parse(store.credentials.get(owner, a.id, 'oauth')).accessToken, 'new-access');
+});
+
+test('new OAuth consent supersedes an older exchange and refresh for the same account', async t => {
+  const { store, options } = await fixture(t);
+  const a = store.accounts.create(owner, { provider: 'gmail', address: 'race@example.test' });
+  const refresh = deferred();
+  const exchange = deferred();
+  const oauth = createOAuth({
+    store, clock: options.clock,
+    clients: { gmail: { clientId: 'test', clientSecret: 'fixture', redirectUri: 'https://mail.example.test/callback' } },
+    fetcher: async (_, init) => {
+      const form = new URLSearchParams(init.body);
+      if (form.get('grant_type') === 'refresh_token') await refresh.promise;
+      if (form.get('code') === 'old') await exchange.promise;
+      const label = form.get('code') || 'late-refresh';
+      return Response.json({ access_token: label, refresh_token: label, expires_in: 3600 });
+    },
+  });
+  store.credentials.set(owner, a.id, 'oauth', JSON.stringify({ accessToken: 'old', refreshToken: 'old', expiresAt: 0 }));
+  const start = async () => new URL((await oauth.start(owner, a.id)).authorizationUrl).searchParams.get('state');
+  const refreshing = oauth.auth(owner, a.id);
+  const older = oauth.complete(owner, { state: await start(), code: 'old' });
+  await turn();
+  await oauth.complete(owner, { state: await start(), code: 'current' });
+  exchange.resolve();
+  await assert.rejects(older, { code: 'UNAUTHORIZED' });
+  refresh.resolve();
+  await assert.rejects(refreshing, { code: 'BUSY' });
+  assert.equal((await oauth.auth(owner, a.id)).accessToken, 'current');
+});

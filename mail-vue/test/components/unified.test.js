@@ -361,6 +361,7 @@ describe('external binding', () => {
     api.request.mockResolvedValue({accounts:[gmail]});const w=render(Binding);await flushPromises();await w.get('[data-reauth="1"]').trigger('click')
     api.request.mockImplementation(async path=>path.endsWith('/oauth/start')?{authorizationUrl:'https://evil.test/steal'}:{account:gmail})
     await w.get('form').trigger('submit');await flushPromises()
+    expect(api.request.mock.calls.some(([path])=>path.endsWith('/credentials'))).toBe(false)
     expect(w.get('[role="alert"]').text()).toBe('INVALID_AUTHORIZATION_URL')
     expect(api.request.mock.calls.some(([path])=>path.endsWith('/connect'))).toBe(false)
     expect(w.get('.bound-account').text()).toContain('等待验证')
