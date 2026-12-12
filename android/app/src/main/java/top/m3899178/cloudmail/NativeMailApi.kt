@@ -8,7 +8,14 @@ import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
 internal data class DeviceBinding(val id: String, val token: String, val expiresAt: Long, val cursor: MailCursor)
-internal data class MailUpdate(val unread: Int, val cursor: MailCursor)
+internal data class MailUpdate(val unread: Int, val cursor: MailCursor) {
+    fun applyTo(previous: MailCursor, deliver: (Int) -> Boolean, save: (MailCursor) -> Unit) {
+        if (!cursor.advances(previous)) return
+        // A stopped worker or a denied post must leave this batch available next time.
+        if (unread > 0 && !deliver(unread)) return
+        save(cursor)
+    }
+}
 
 internal class MailHttpStatus(val status: Int) : IOException()
 

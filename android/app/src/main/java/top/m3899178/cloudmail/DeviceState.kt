@@ -90,9 +90,10 @@ internal object DeviceState {
         }
     }
 
-    @Synchronized fun advanceIfCurrent(context: Context, previous: DeviceBinding, update: MailUpdate, deliver: (Int) -> Unit) {
-        if (binding(context) != previous || !update.cursor.advances(previous.cursor)) return
-        DeviceVault(context).write(previous.copy(cursor = update.cursor))
-        if (update.unread > 0) deliver(update.unread)
+    @Synchronized fun advanceIfCurrent(context: Context, previous: DeviceBinding, update: MailUpdate, deliver: (Int) -> Boolean) {
+        if (binding(context) != previous) return
+        update.applyTo(previous.cursor, deliver) { cursor ->
+            DeviceVault(context).write(previous.copy(cursor = cursor))
+        }
     }
 }

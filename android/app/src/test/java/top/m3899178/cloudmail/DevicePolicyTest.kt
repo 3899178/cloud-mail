@@ -33,4 +33,35 @@ class DevicePolicyTest {
         assertTrue(MailCursor(11, 14).advances(cursor))
         assertTrue(MailCursor(12, 13).advances(cursor))
     }
+
+    @Test fun cancelledNotificationCanBeRetriedUntilPosted() {
+        var cursor = MailCursor(7, 4)
+        val update = MailUpdate(3, MailCursor(8, 6))
+        val posted = mutableListOf<Int>()
+        update.applyTo(cursor, { false }) { cursor = it }
+        assertEquals(MailCursor(7, 4), cursor)
+        repeat(2) {
+            update.applyTo(cursor, { posted.add(it) }) { cursor = it }
+        }
+        assertEquals(listOf(3), posted)
+        assertEquals(update.cursor, cursor)
+    }
+
+    @Test fun permissionFailureLeavesNotificationPending() {
+        var cursor = MailCursor(7, 4)
+        val update = MailUpdate(1, MailCursor(7, 5))
+        try {
+            update.applyTo(cursor, { throw SecurityException() }) { cursor = it }
+            fail("Expected notification to be denied")
+        } catch (_: SecurityException) {
+            assertEquals(MailCursor(7, 4), cursor)
+        }
+    }
+
+    @Test fun alreadyReadArrivalsAdvanceSilentlyAndNeitherCursorCanRegress() {
+        var cursor = MailCursor(7, 4)
+        MailUpdate(0, MailCursor(8, 4)).applyTo(cursor, { error("Unexpected notification") }) { cursor = it }
+        assertEquals(MailCursor(8, 4), cursor)
+        MailUpdate(1, MailCursor(7, 6)).applyTo(cursor, { error("Stale update") }) { error("Cursor regressed") }
+    }
 }

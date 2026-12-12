@@ -31,7 +31,9 @@ class MailNotificationWorker(context: Context, params: WorkerParameters) : Worke
                 val update = NativeMailApi(MailOrigin(BuildConfig.MAIL_ORIGIN)).notifications(device)
                 if (!isStopped && canNotify(context)) {
                     DeviceState.advanceIfCurrent(context, device, update) { unread ->
-                        if (!isStopped) showNotification(unread)
+                        if (isStopped || !canNotify(context)) return@advanceIfCurrent false
+                        showNotification(unread)
+                        true
                     }
                 }
             }

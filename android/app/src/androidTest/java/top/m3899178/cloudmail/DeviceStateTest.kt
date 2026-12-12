@@ -53,6 +53,29 @@ class DeviceStateTest {
         assertEquals(listOf(2), delivered)
     }
 
+    @Test fun notificationProgressSurvivesCancellationAndPermissionDenial() {
+        val device = DeviceBinding("pending", "test-only", Long.MAX_VALUE, MailCursor(1, 2))
+        assertTrue(DeviceState.install(context, DeviceState.currentGeneration(), device))
+        val arrival = MailUpdate(1, MailCursor(2, 2))
+        DeviceState.advanceIfCurrent(context, device, arrival) { false }
+        assertEquals(device, DeviceState.binding(context))
+        try {
+            DeviceState.advanceIfCurrent(context, device, arrival) { throw SecurityException() }
+            fail("Expected notification to be denied")
+        } catch (_: SecurityException) {
+            assertEquals(device, DeviceState.binding(context))
+        }
+        val delivered = mutableListOf<Int>()
+        repeat(2) {
+            DeviceState.advanceIfCurrent(context, device, arrival) {
+                assertEquals(device, DeviceState.binding(context))
+                delivered.add(it)
+            }
+        }
+        assertEquals(listOf(1), delivered)
+        assertEquals(device.copy(cursor = arrival.cursor), DeviceState.binding(context))
+    }
+
     @Test fun schedulesOnePeriodicCheckAndClearsTheJobAndNotificationOnUnbind() {
         val workManager = WorkManager.getInstance(context)
         fun activeJobs() = workManager.getWorkInfosForUniqueWork(MailNotificationWorker.WORK_NAME)
