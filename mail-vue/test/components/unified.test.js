@@ -630,3 +630,109 @@ describe('binding boundaries', () => {
     expect(w.find('form').exists()).toBe(false)
   })
 })
+
+describe('returning to a hidden mail tab', () => {
+  let hidden
+  beforeEach(() => {
+    vi.useFakeTimers()
+    hidden = true
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+  })
+  afterEach(() => vi.restoreAllMocks())
+  async function reveal() {
+    hidden = false
+    document.dispatchEvent(new Event('visibilitychange'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+  }
+  async function sendQueued() {
+    const w = render(Composer)
+    useUnifiedStore().accounts = [account]
+    w.vm.open()
+    await flushPromises()
+    await w.get('input[placeholder]').setValue('recipient@test')
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    return w
+  }
+  it('resumes one pending send lookup without submitting the message again', async () => {
+    api.request.mockResolvedValueOnce({operation:{id:'send-1',state:'queued'}})
+      .mockResolvedValue({operation:{id:'send-1',state:'succeeded'}})
+    const w = await sendQueued()
+    await vi.advanceTimersByTimeAsync(7000)
+    expect(api.request).toHaveBeenCalledTimes(1)
+    await reveal()
+    expect(w.text()).toContain('操作成功')
+    expect(api.request.mock.calls.map(([path])=>path)).toEqual(['/unified/messages/send','/external/operations/send-1'])
+  })
+  it('resumes a pending read confirmation after the poll deadline', async () => {
+    api.request.mockImplementation(async path => {
+      if(path==='/unified/messages')return page([message('pending')])
+      if(path.endsWith('/read'))return {operation:{id:'read-1',state:'queued'}}
+      if(path==='/external/operations/read-1')return {operation:{id:'read-1',state:'succeeded'}}
+      return {message:message('pending')}
+    })
+    const w = render(Unified)
+    await flushPromises()
+    await w.get('[data-message-ref]').trigger('click')
+    await flushPromises()
+    await w.get('[data-mark-read]').trigger('click')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(useUnifiedStore().detail.unread).toBe(true)
+    await reveal()
+    expect(useUnifiedStore().detail.unread).toBe(false)
+    expect(api.request.mock.calls.filter(([path])=>path.endsWith('/read'))).toHaveLength(1)
+  })
+  it('resumes a missed index retry without losing the applied search', async () => {
+    api.request.mockResolvedValueOnce(page([])).mockRejectedValueOnce({code:'LOCAL_INDEX_NOT_READY'}).mockResolvedValue(page([message('found')]))
+    const w=render(Unified)
+    await flushPromises()
+    await w.get('[data-search-text]').setValue('receipt')
+    await w.get('[data-mail-search]').trigger('submit')
+    await vi.advanceTimersByTimeAsync(1500)
+    await reveal()
+    expect(w.find('[data-message-ref="found"]').exists()).toBe(true)
+    expect(api.request.mock.calls.at(-1)[1].query.search).toBe('receipt')
+    expect(api.request).toHaveBeenCalledTimes(3)
+  })
+  it('cancels a delayed lookup on unmount',async()=>{
+    api.request.mockResolvedValue({operation:{id:'send-1',state:'queued'}})
+    const w=await sendQueued()
+    await vi.advanceTimersByTimeAsync(3000)
+    wrappers.splice(wrappers.indexOf(w),1)
+    w.unmount()
+    await reveal()
+    expect(api.request).toHaveBeenCalledTimes(1)
+  })
+  it('rejects the result of a different send',async()=>{
+    api.request.mockResolvedValueOnce({operation:{id:'send-1',state:'queued'}})
+      .mockResolvedValue({operation:{id:'send-2',state:'succeeded'}})
+    const w=await sendQueued()
+    await vi.advanceTimersByTimeAsync(3000)
+    await reveal()
+    expect(w.text()).not.toContain('操作成功')
+    expect(w.find('[role="alert"]').exists()).toBe(true)
+  })
+  it('does not query the previous user after session invalidation',async()=>{
+    api.request.mockResolvedValue({operation:{id:'send-1',state:'queued'}})
+    await sendQueued()
+    await vi.advanceTimersByTimeAsync(3000)
+    session.advance()
+    await reveal()
+    expect(api.request).toHaveBeenCalledTimes(1)
+  })
+  it('does not let an earlier running response replace a manual confirmation',async()=>{
+    hidden=false
+    let resolveOld
+    api.request.mockResolvedValueOnce({operation:{id:'send-1',state:'queued'}})
+      .mockImplementationOnce(()=>new Promise(resolve=>{resolveOld=resolve}))
+      .mockResolvedValue({operation:{id:'send-1',state:'succeeded'}})
+    const w=await sendQueued()
+    await vi.advanceTimersByTimeAsync(2100)
+    await w.get('.actions button[type="button"]').trigger('click')
+    await flushPromises()
+    resolveOld({operation:{id:'send-1',state:'running'}})
+    await flushPromises()
+    expect(w.text()).toContain('操作成功')
+  })
+})

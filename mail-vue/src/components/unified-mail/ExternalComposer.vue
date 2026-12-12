@@ -13,12 +13,13 @@
       <div v-for="upload in uploads" :key="upload.key" class="upload-row"><span>{{upload.filename}} · {{phaseLabel(upload.phase)}} {{upload.percent}}% {{upload.error}}</span><button type="button" :disabled="locked" @click="cancelUpload(upload)">{{upload.phase==='ready'?'移除':'取消'}}</button></div>
       <p v-if="error" role="alert">{{error}}</p>
       <p v-if="operation" role="status">{{operationStatus(operation)}} {{operation.errorCode}}</p>
-      <div class="actions"><button type="submit" :disabled="locked || uploading || operation?.state==='succeeded'">发送</button><button v-if="operation?.id" type="button" @click="checkOperation">查询原发送结果</button><button v-if="operation?.state==='failed'" type="button" @click="newAttempt">开始新的发送尝试</button></div>
+      <div class="actions"><button type="submit" :disabled="locked || uploading || operation?.state==='succeeded'">发送</button><button v-if="operation?.id && !['succeeded','failed'].includes(operation.state)" type="button" @click="checkOperation">查询原发送结果</button><button v-if="operation?.state==='failed'" type="button" @click="newAttempt">开始新的发送尝试</button></div>
     </form>
     <div v-if="confirmClose" class="discard-confirm">关闭将丢弃当前外部草稿并取消未使用的附件。<button @click="discard">确认关闭</button><button @click="confirmClose=false">继续编辑</button></div>
   </section></div>
 </template>
 <script setup>
+import {whenVisibleAfter} from '@/components/unified-mail/visible-delay.js'
 import {computed,onBeforeUnmount,reactive,ref,markRaw,watch} from 'vue'
 import {useUnifiedStore} from '@/store/unified.js'
 import {useUserStore} from '@/store/user.js'
@@ -30,7 +31,7 @@ import {plainBody,replyAddress} from './safe-content.js'
 const store=useUnifiedStore(),opened=ref(false),kind=ref('send'),sourceMessage=ref(null),operation=ref(null),error=ref(''),sending=ref(false),confirmClose=ref(false)
 const owner=useUserStore()
 const form=reactive({accountId:'',to:'',cc:'',bcc:'',subject:'',text:'',attachmentIds:[]}),uploads=ref([])
-let generation=0,sendController,pollTimer,polls=0
+let generation=0,sendController,cancelPoll,polls=0
 const locked=computed(()=>sending.value || ['queued','running','uncertain','failed'].includes(operation.value?.state))
 const uploading=computed(()=>uploads.value.some(u=>u.phase!=='ready'))
 const phaseLabel=phase=>({hashing:'计算完整性哈希',uploading:'上传中',ready:'附件就绪',cancelled:'已取消',error:'失败'}[phase]||phase)
@@ -42,7 +43,7 @@ function open(message=null,action='send'){
   opened.value=true
 }
 function close(){if(sending.value||locked.value){confirmClose.value=true;return}if(form.text||form.subject||form.to||uploads.value.length){confirmClose.value=true;return}discard()}
-function discard(){generation++;clearTimeout(pollTimer);polls=0;sendController?.abort();for(const u of uploads.value){u.controller.abort();cleanup(u)}uploads.value=[];opened.value=false;sourceMessage.value=null;Object.assign(form,{accountId:'',to:'',cc:'',bcc:'',subject:'',text:'',attachmentIds:[]});operation.value=null;error.value='';confirmClose.value=false;sending.value=false}
+function discard(){generation++;cancelPoll?.();polls=0;sendController?.abort();for(const u of uploads.value){u.controller.abort();cleanup(u)}uploads.value=[];opened.value=false;sourceMessage.value=null;Object.assign(form,{accountId:'',to:'',cc:'',bcc:'',subject:'',text:'',attachmentIds:[]});operation.value=null;error.value='';confirmClose.value=false;sending.value=false}
 async function cleanup(upload){if(upload.id&&upload.lease.current()){try{await request(`/external/uploads/${encodeURIComponent(upload.id)}`,{method:'DELETE',signal:upload.lease.signal});return null}catch(e){return safeCode(e)}}return null}
 async function cancelUpload(upload){upload.controller.abort();const failure=await cleanup(upload);if(upload.lease.current()&&uploads.value.includes(upload)){if(failure){upload.phase='error';upload.error=`取消待清理：${failure}；可再次取消，过期后服务器会回收。`}else uploads.value=uploads.value.filter(u=>u!==upload)}}
 async function changeSender(){generation++;for(const u of uploads.value){u.controller.abort();cleanup(u)}uploads.value=[];operation.value=null;error.value=''}
@@ -77,13 +78,29 @@ async function send(){
   }}finally{if(lease.current()&&run===generation)sending.value=false}
 }
 async function checkOperation(){
-  if(!operation.value?.id)return
-  const lease=session.lease(),run=generation,id=operation.value.id
-  try{const data=await request(`/external/operations/${encodeURIComponent(id)}`,{signal:lease.signal});lease.assertCurrent();if(run===generation)operation.value=data.operation}
-  catch(e){if(lease.current()&&run===generation&&!stale(e))error.value=safeCode(e)}
+  const id=operation.value?.id,run=generation
+  const pending=()=>run===generation && operation.value?.id===id && !['failed','succeeded'].includes(operation.value?.state)
+  if(!id || !pending())return
+  const lease=session.lease()
+  try{
+    const data=await request('/external/operations/'+encodeURIComponent(id),{signal:lease.signal})
+    lease.assertCurrent()
+    if(!pending())return
+    if(data.operation?.id!==id)throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
+    error.value=''
+    operation.value=data.operation
+  }catch(e){if(lease.current()&&pending()&&!stale(e))error.value=safeCode(e)}
 }
 function newAttempt(){if(operation.value?.state==='failed'){operation.value=null;error.value='附件已失效，请重新选择需要的文件。'}}
-watch(operation,op=>{clearTimeout(pollTimer);const lease=session.lease(),run=generation;if(op?.id&&['queued','running'].includes(op.state)&&polls++<30)pollTimer=setTimeout(()=>{if(lease.current()&&run===generation&&opened.value&&!document.hidden)checkOperation()},2000);else if(!op||!['queued','running'].includes(op.state))polls=0})
+watch(operation,op=>{
+  cancelPoll?.()
+  if(!op?.id || !['queued','running'].includes(op.state)){polls=0;return}
+  if(polls++>=30)return
+  const lease=session.lease(),run=generation
+  cancelPoll=whenVisibleAfter(2000,()=>{
+    if(lease.current()&&run===generation&&opened.value&&operation.value===op)checkOperation()
+  })
+})
 watch(()=>owner.user.email,discard,{flush:'sync'})
 onBeforeUnmount(discard)
 defineExpose({open})

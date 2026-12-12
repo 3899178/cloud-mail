@@ -40,6 +40,7 @@
   </section>
 </template>
 <script setup>
+import {whenVisibleAfter} from '@/components/unified-mail/visible-delay.js'
 import {computed,onMounted,onBeforeUnmount,ref,watch} from 'vue'
 import {useRouter} from 'vue-router'
 import {useUnifiedStore} from '@/store/unified.js'
@@ -66,15 +67,15 @@ const sourceAccount=message=>{
 }
 const folderName=folder=>({Inbox:'收件箱',INBOX:'收件箱',Archive:'归档',archive:'归档'}[folder]||folder)
 const date=value=>new Date(value).toLocaleString()
-let alive=true,retryTimer,refreshTimer,pollTimer,indexAttempts=0,polls=0
+let alive=true,cancelRetry,refreshTimer,cancelPoll,indexAttempts=0,polls=0
 const importing=ref(false),importProgress=ref(null)
 let importController,importRevision=0
 function cancelImport(notice=false){importRevision++;importController?.abort();importing.value=false;importProgress.value=null;if(notice)actionError.value='已取消读取，未打开转发 / 回复窗口。'}
 const viewLease=session.lease()
 function backToList(){store.detailGeneration++;store.operationGeneration++;store.detail=null;store.operation=null;confirmTrash.value=false}
-function refresh(){indexAttempts=0;clearTimeout(retryTimer);store.load({refresh:true})}
+function refresh(){indexAttempts=0;cancelRetry?.();store.load({refresh:true})}
 function submitSearch(){
-  try{store.setSearch(searchText.value,searchField.value);searchText.value=store.search.text;indexAttempts=0;clearTimeout(retryTimer);store.load()}
+  try{store.setSearch(searchText.value,searchField.value);searchText.value=store.search.text;indexAttempts=0;cancelRetry?.();store.load()}
   catch{store.error='INVALID_INPUT'}
 }
 function clearSearch(){searchText.value='';searchField.value='all';submitSearch()}
@@ -93,17 +94,17 @@ function trash(){confirmTrash.value=false;store.mutate('trash',store.detail.ref)
 watch(()=>store.detail?.ref,()=>{cancelImport();confirmTrash.value=false;actionError.value=''})
 watch(()=>[store.selection.source,store.selection.accountId],()=>{indexAttempts=0;if(viewLease.current())store.load()})
 watch(()=>store.error,error=>{
-  clearTimeout(retryTimer)
-  if(error==='LOCAL_INDEX_NOT_READY' && indexAttempts<4){const delay=1000*2**indexAttempts++;retryTimer=setTimeout(()=>{if(alive&&viewLease.current()&&!document.hidden)store.load()},delay)}
+  cancelRetry?.()
+  if(error==='LOCAL_INDEX_NOT_READY' && indexAttempts<4){const delay=1000*2**indexAttempts++;cancelRetry=whenVisibleAfter(delay,()=>{if(alive&&viewLease.current())store.load()})}
 })
 watch(()=>store.operation,operation=>{
-  clearTimeout(pollTimer)
-  if(operation?.id && ['queued','running'].includes(operation.state) && polls++<30)pollTimer=setTimeout(()=>{if(alive&&viewLease.current()&&!document.hidden)store.checkOperation()},2000)
+  cancelPoll?.()
+  if(operation?.id && ['queued','running'].includes(operation.state) && polls++<30)cancelPoll=whenVisibleAfter(2000,()=>{if(alive&&viewLease.current()&&operation===store.operation)store.checkOperation()})
   else if(!operation||!['queued','running'].includes(operation.state))polls=0
 })
 function visible(){if(!document.hidden&&viewLease.current()&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})}
 onMounted(()=>{store.load();refreshTimer=setInterval(()=>{if(viewLease.current()&&!document.hidden&&!store.loading&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})},10000);document.addEventListener('visibilitychange',visible)})
-onBeforeUnmount(()=>{alive=false;cancelImport();store.listGeneration++;store.detailGeneration++;store.operationGeneration++;store.loading=false;clearTimeout(retryTimer);clearTimeout(pollTimer);clearInterval(refreshTimer);document.removeEventListener('visibilitychange',visible)})
+onBeforeUnmount(()=>{alive=false;cancelImport();store.listGeneration++;store.detailGeneration++;store.operationGeneration++;store.loading=false;cancelRetry?.();cancelPoll?.();clearInterval(refreshTimer);document.removeEventListener('visibilitychange',visible)})
 </script>
 <style scoped>
 .unified-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--el-border-color);flex-shrink:0}.unified-search input{flex:1;min-width:160px}.unified-search input,.unified-search select{padding:8px;color:var(--el-text-color-primary);background:var(--el-bg-color);border:1px solid var(--el-border-color);border-radius:6px}.unified-search small{flex-basis:100%;overflow-wrap:anywhere;color:var(--el-text-color-secondary)}
