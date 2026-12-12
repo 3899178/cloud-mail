@@ -1,4 +1,5 @@
 import app from '../hono/hono';
+import { sha256 } from '../service/device-session';
 import Kv from '../const/kv-const';
 import constant from '../const/constant';
 import result from '../model/result';
@@ -9,14 +10,9 @@ import { fail } from '../../../shared/unified-mail/index.mjs';
 
 const ENROLLMENT = 'cloud-mail-device-enrollment';
 const NOTIFICATIONS = 'cloud-mail-device-notifications';
-const encoder = new TextEncoder();
+
 const validCursor = value => Number.isSafeInteger(value) && value >= 0;
 const validKey = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
-
-async function sha256(value) {
-  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
-  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
-}
 
 async function deviceClaims(c, token, aud) {
   if (typeof token !== 'string' || token.length > 2048) fail('UNAUTHORIZED');

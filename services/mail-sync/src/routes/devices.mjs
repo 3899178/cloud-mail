@@ -16,6 +16,10 @@ export function mountDeviceRoutes(app, devices) {
   app.get('/v1/devices', c => c.json({ devices: devices.list(c.get('ownerId')) }));
   app.post('/v1/devices/enrollments', c => c.json(devices.beginEnrollment(c.get('ownerId'), input(c)), 201));
   app.post('/v1/devices/exchange', c => c.json({ device: devices.exchangeEnrollment(c.get('ownerId'), input(c)) }, 201));
+  app.post('/v1/devices/revoke-session', c => {
+    devices.revokeSession(c.get('ownerId'), input(c).sessionHash);
+    return c.json({ revoked: true });
+  });
   app.delete('/v1/devices/:id', c => {
     devices.revoke(c.get('ownerId'), c.req.param('id'));
     return c.json({ revoked: true });

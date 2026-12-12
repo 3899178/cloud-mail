@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSyncApp } from '../../../services/mail-sync/src/app.mjs';
+import { encodeSourceRef } from '../../../shared/unified-mail/index.mjs';
 import { openStore } from '../../../services/mail-sync/src/core/store.mjs';
 
 const workerDir = fileURLToPath(new URL('../../', import.meta.url));
@@ -40,8 +41,33 @@ try {
 
   // Keep providers and scheduler offline. The actual sync API verifies signed requests and reads SQLite.
   app = createSyncApp({ store, gatewayKey });
+  const accountId = 'notification-account';
+  for (const owner of ['1', '2']) {
+    store.accounts.create(owner, { id: accountId, provider: 'imap', address: 'device-' + owner + '@example.test' });
+  }
+  function deliver(owner, id, receivedAt, unread = true) {
+    store.messages.ingest(owner, accountId, {
+      folder: 'Archive', checkpoint: { cursor: id },
+      messages: [{ sourceId: id, subject: 'Synthetic mail', text: 'Fixture', receivedAt, unread }],
+    });
+    const ref = encodeSourceRef({ source: 'external', accountId, id });
+    store.sources.complete(owner, ref);
+    return ref;
+  }
+  deliver('1', 'before-enrollment', 4000);
+  function fixtureFetch(req) {
+    if (req.method === 'POST' && new URL(req.url).pathname === '/__fixture/mixed-arrivals') {
+      // Delayed delivery and a replay of the completion event for the same message.
+      store.sources.complete('1', deliver('1', 'first', 1000));
+      deliver('1', 'second', 2000);
+      deliver('1', 'already-read', 3000, false);
+      deliver('2', 'first', 1000);
+      return new Response(null, { status: 204 });
+    }
+    return app.fetch(req);
+  }
   const address = await new Promise((resolve, reject) => {
-    server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 }, resolve);
+    server = serve({ fetch: fixtureFetch, hostname: '127.0.0.1', port: 0 }, resolve);
     server.once('error', reject);
   });
   process.exitCode = await new Promise((resolve, reject) => {

@@ -137,3 +137,35 @@ test('device notification cursor follows ready arrivals, including mail with an 
   store.devices.revoke(owner, device.id);
   assert.throws(() => store.devices.notifications(owner, device.token, second.cursor), { code: 'UNAUTHORIZED' });
 });
+
+test('logout revokes only the matching owner and session, including in-flight grants across restart', async t => {
+  const { store, options, tick } = await fixture(t);
+  const sibling = { ...input, sessionHash: createHash('sha256').update('second-session').digest('hex') };
+  function bind(who, data) {
+    const { code } = store.devices.beginEnrollment(who, data);
+    return store.devices.exchangeEnrollment(who, { code, verifier });
+  }
+  const first = bind(owner, input);
+  const second = bind(owner, input);
+  const retained = bind(owner, sibling);
+  const foreign = bind(other, input);
+  const pending = store.devices.beginEnrollment(owner, input);
+  assert.throws(() => store.devices.revokeSession(owner, ''), { code: 'INVALID_INPUT' });
+  store.devices.revokeSession(owner, sessionHash);
+  const revokedAt = options.clock();
+  tick(10);
+  store.devices.revokeSession(owner, sessionHash);
+  const reopened = openStore(options);
+  try {
+    for (const device of [first, second]) {
+      assert.throws(() => reopened.devices.notifications(owner, device.token, 0), { code: 'UNAUTHORIZED' });
+      assert.equal(reopened.devices.list(owner).find(row => row.id === device.id).revokedAt, revokedAt);
+    }
+    assert.throws(() => reopened.devices.exchangeEnrollment(owner, { code: pending.code, verifier }), { code: 'UNAUTHORIZED' });
+    assert.throws(() => reopened.devices.beginEnrollment(owner, input), { code: 'UNAUTHORIZED' });
+    assert.equal(reopened.devices.notifications(owner, retained.token, 0).unread, 0);
+    assert.equal(reopened.devices.notifications(other, foreign.token, 0).unread, 0);
+  } finally {
+    reopened.close();
+  }
+});

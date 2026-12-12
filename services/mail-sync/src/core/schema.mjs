@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS device_sessions (
   PRIMARY KEY(owner_id,device_id),
   FOREIGN KEY(owner_id,device_id) REFERENCES devices(owner_id,id) ON DELETE CASCADE
 ) STRICT;
+CREATE TABLE IF NOT EXISTS revoked_device_sessions (
+  owner_id TEXT NOT NULL, session_hash TEXT NOT NULL, expires_at INTEGER NOT NULL,
+  PRIMARY KEY(owner_id,session_hash)
+) STRICT;
+CREATE INDEX IF NOT EXISTS revoked_device_session_expiry ON revoked_device_sessions(expires_at);
 CREATE TABLE IF NOT EXISTS assertion_nonces (
   owner_id TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(owner_id,nonce)
 ) STRICT;

@@ -52,7 +52,8 @@ export async function syncRequest(c, {
   body = new Uint8Array(),
   ownerId = String(c.get('user').userId),
   headers = {},
-  stream = false
+  stream = false,
+  timeoutMs = stream ? 120000 : 60000
 }) {
   const allowed = c.env.MAIL_SYNC_ALLOWED_OWNER_IDS;
   if (allowed !== undefined) {
@@ -85,7 +86,7 @@ export async function syncRequest(c, {
       ...headers
     },
     body: ['GET', 'HEAD'].includes(method) ? undefined : body,
-    signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(stream ? 120000 : 60000)])
+    signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(timeoutMs)])
   });
   let response;
   try {

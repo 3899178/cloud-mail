@@ -1,4 +1,5 @@
 import app from '../hono/hono';
+import { revokeSessionDevices } from '../service/device-session';
 import loginService from '../service/login-service';
 import result from '../model/result';
 import userContext from '../security/user-context';
@@ -17,6 +18,7 @@ app.post('/register', async (c) => {
 app.delete('/logout', async (c) => {
 	await loginService.logout(c, userContext.getUserId(c));
 	clearSession(c);
+	await revokeSessionDevices(c);
 	return c.json(result.ok());
 });
 

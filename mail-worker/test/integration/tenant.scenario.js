@@ -1,4 +1,7 @@
+import Kv from '../../src/const/kv-const';
+import jwt from '../../src/utils/jwt-utils';
 import { it, expect } from 'vitest';
+import worker from '../../src/index';
 import app from '../../src/hono/webs';
 import { fixture, auth, env } from '../fixture';
 import feedMigration from '../../migrations/0001_unified_feed.sql?raw';
@@ -140,34 +143,79 @@ it('binds Android notification access to the owner, device and web session', asy
   expect(list.data.devices.map(device => device.id)).toContain(id);
   expect(JSON.stringify(list)).not.toContain(token);
 
-  const poll = () => request('/devices/notifications', { method: 'POST', body: { cursor }, headers: authorization });
+  // Match the Android client, which has no browser cookie or Origin header.
+  const poll = (checkpoint = cursor) => worker.fetch(new Request(origin + '/api/devices/notifications', {
+    method: 'POST', headers: { ...authorization, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cursor: checkpoint }),
+  }), env, {});
   const baseline = await poll();
   expect(baseline.status).toBe(200);
   expect((await baseline.json()).data).toEqual({ unread: 0, cursor });
   expect(cursor.local).toBeGreaterThan(0);
+  expect(cursor.external).toBeGreaterThan(0);
   const rewound = await request('/devices/notifications', {
     method: 'POST', body: { cursor: { local: 0, external: 0 } }, headers: authorization,
   });
   expect((await rewound.json()).data).toEqual({ unread: 0, cursor });
   await env.db.prepare("INSERT INTO email(user_id,account_id,type,subject) VALUES(1,1,0,'private mail'),(2,2,0,'another owner'),(1,1,1,'sent mail')").run();
+  expect((await fetch('http://127.0.0.1:' + env.TEST_SYNC_PORT + '/__fixture/mixed-arrivals', { method: 'POST' })).status).toBe(204);
   const fresh = await poll();
   expect(fresh.status).toBe(200);
   const counts = (await fresh.json()).data;
   expect(Object.keys(counts).sort()).toEqual(['cursor', 'unread']);
-  expect(counts.unread).toBe(1);
-  expect((await (await request('/devices/notifications', {
-    method: 'POST', body: { cursor: counts.cursor }, headers: authorization,
-  })).json()).data.unread).toBe(0);
+  expect(counts.unread).toBe(3);
+  expect(counts.cursor.local).toBeGreaterThan(cursor.local);
+  expect(counts.cursor.external).toBeGreaterThan(cursor.external);
+  expect((await (await poll()).json()).data).toEqual(counts);
+  expect((await (await poll(counts.cursor)).json()).data).toEqual({ unread: 0, cursor: counts.cursor });
   expect((await request('/devices/' + id, { method: 'DELETE', headers: owner })).status).toBe(200);
   expect((await poll()).status).toBe(401);
 
   const secondCode = (await (await enroll(owner)).json()).data.code;
   const second = (await (await exchange(secondCode, verifier)).json()).data;
+  // Keep a second browser session for the same owner, with its own phone.
+  const sessionKey = Kv.AUTH_INFO + '1';
+  const info = await env.kv.get(sessionKey, { type: 'json' });
+  const siblingToken = crypto.randomUUID();
+  info.tokens.push(siblingToken);
+  await env.kv.put(sessionKey, JSON.stringify(info));
+  const siblingBearer = await jwt.generateToken({ env }, { userId: 1, token: siblingToken });
+  const siblingExchange = await request('/session/exchange', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + siblingBearer },
+  });
+  const sibling = {
+    Cookie: siblingExchange.headers.get('Set-Cookie').split(';')[0],
+    'X-CSRF-Token': (await siblingExchange.json()).data.csrfToken,
+  };
+  const siblingCode = (await (await enroll(sibling)).json()).data.code;
+  const siblingDevice = (await (await exchange(siblingCode, verifier)).json()).data;
+  const outstanding = (await (await enroll(owner)).json()).data.code;
   const signedOut = await request('/logout', { method: 'DELETE', headers: owner });
   expect(signedOut.status).toBe(200);
   const afterLogout = await request('/devices/notifications', {
     method: 'POST', body: { cursor: second.cursor }, headers: { Authorization: `Bearer ${second.token}` },
   });
   expect(afterLogout.status).toBe(401);
+  const remaining = (await (await request('/devices', { headers: sibling })).json()).data.devices;
+  expect(remaining.filter(device => !device.revokedAt).map(device => device.id)).toEqual([siblingDevice.id]);
+  // Even when the web store returns its pre-logout snapshot, the service
+  // must reject both the earlier device and an unclaimed enrollment.
+  await env.kv.put(sessionKey, JSON.stringify(info));
+  expect((await exchange(outstanding, verifier)).status).toBe(401);
+  expect((await enroll(owner)).status).toBe(401);
+  const nativePoll = device => request('/devices/notifications', {
+    method: 'POST', body: { cursor: device.cursor }, headers: { Authorization: 'Bearer ' + device.token },
+  });
+  expect((await nativePoll(second)).status).toBe(401);
+  expect((await nativePoll(siblingDevice)).status).toBe(200);
   expect((await request('/devices', { headers: other })).status).toBe(200);
+
+  // A failed cleanup call must not keep a browser authenticated.
+  env.MAIL_SYNC = { fetch: async () => { throw new Error('fixture unavailable'); } };
+  const offlineLogout = await request('/logout', { method: 'DELETE', headers: sibling });
+  expect((await offlineLogout.json()).code).toBe(200);
+  expect(offlineLogout.headers.get('Set-Cookie')).toContain('Max-Age=0');
+  expect((await request('/session', { headers: sibling })).status).toBe(401);
+  connectSyncFixture();
+  expect((await nativePoll(siblingDevice)).status).toBe(401);
 });

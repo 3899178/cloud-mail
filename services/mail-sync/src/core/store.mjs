@@ -15,6 +15,7 @@ const messageDto = (r, detail = false) => ({ ref: r.ref, accountId: r.account_id
 const operationDto = r => ({ id: r.id, accountId: r.account_id, ref: r.ref, kind: r.kind, state: r.state, errorCode: r.error_code, createdAt: r.created_at, updatedAt: r.updated_at });
 const deviceDto = r => ({ id: r.id, label: r.label, createdAt: r.created_at, expiresAt: r.expires_at, revokedAt: r.revoked_at, scopes: ['notifications'] });
 const hash = token => createHash('sha256').update(token).digest('hex');
+const validSessionHash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const DEVICE_ENROLLMENT_TTL = 5 * 60_000;
 
 export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
@@ -184,17 +185,33 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       text(label, 128);
       if (typeof challenge !== 'string' || challenge.length !== 43 ||
           Buffer.from(challenge, 'base64url').toString('base64url') !== challenge ||
-          typeof sessionHash !== 'string' || sessionHash.length !== 64 || !/^[0-9a-f]+$/.test(sessionHash)) {
+          !validSessionHash(sessionHash)) {
         fail('INVALID_INPUT');
       }
       const code = randomBytes(32).toString('base64url');
       const now = clock();
       const expiresAt = now + DEVICE_ENROLLMENT_TTL;
       transaction(() => {
+        if (get('SELECT 1 FROM revoked_device_sessions WHERE owner_id=? AND session_hash=? AND expires_at>?', who, sessionHash, now)) fail('UNAUTHORIZED');
         run('DELETE FROM device_enrollments WHERE expires_at<=?', now);
         run('INSERT INTO device_enrollments VALUES(?,?,?,?,?,?)', hash(code), who, label, challenge, sessionHash, expiresAt);
       });
       return { code, expiresAt };
+    },
+    revokeSession(who, sessionHash) {
+      owner(who);
+      if (!validSessionHash(sessionHash)) fail('INVALID_INPUT');
+      const now = clock();
+      transaction(() => {
+        // A delayed enrollment can arrive after logout. Fence this session
+        // for the web cookie lifetime, without retaining the original token.
+        run('DELETE FROM revoked_device_sessions WHERE expires_at<=?', now);
+        run('INSERT OR IGNORE INTO revoked_device_sessions VALUES(?,?,?)', who, sessionHash, now + 30 * 86400000);
+        run('DELETE FROM device_enrollments WHERE owner_id=? AND session_hash=?', who, sessionHash);
+        run(`UPDATE devices SET revoked_at=? WHERE owner_id=? AND revoked_at IS NULL
+          AND id IN (SELECT device_id FROM device_sessions WHERE owner_id=? AND session_hash=?)`,
+          now, who, who, sessionHash);
+      });
     },
     exchangeEnrollment(who, { code, verifier }) {
       owner(who);
