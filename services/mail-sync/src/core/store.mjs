@@ -265,7 +265,7 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
     },
   };
   let attachments;
-  try { attachments = createAttachments({ dataDir, run, all, get, messageRow }); }
+  try { attachments = createAttachments({ dataDir, run, all, get, messageRow, transaction }); }
   catch (e) { statements.clear(); db.close(); vault.close(); throw e; }
   let closed = false;
   const sources = createReconciliation({ run, all, get, transaction, accountRow, messageRow, attachments });

@@ -1,5 +1,7 @@
 // Opt-in local workload. Both TLS peers share the Node heap. The separate
 // Linux acceptance suite measures the service cgroup with external providers.
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './core/helpers.mjs';
@@ -83,6 +85,8 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
     }
     await cycle('100 new messages with old dates', 100);
     const saved = new Map();
+    const inboxFiles = new Map();
+    const disk = (owner, id) => readdirSync(join(options.dataDir, owner, id)).sort();
     for (const [owner, id] of pairs) {
       const items = list(owner, id);
       assert.deepEqual(items.map(m => m.subject).sort(), [owner + '-Archive', owner + '-INBOX']);
@@ -96,7 +100,9 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
         assert.throws(() => store.messages.get(other, item.ref), { code: 'NOT_FOUND' });
         await assert.rejects(store.attachments.read(other, item.ref, file), { code: 'NOT_FOUND' });
         if (item.folder === 'Archive') saved.set(id, { ref: item.ref, file });
+        if (item.folder === 'INBOX') inboxFiles.set(id, file);
       }
+      assert.deepEqual(disk(owner, id), [saved.get(id).file, inboxFiles.get(id)].sort());
     }
     await service.close();
     store.close();
@@ -115,6 +121,7 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
     for (const [owner, id] of pairs) {
       const { ref, file } = saved.get(id);
       const message = store.messages.get(owner, ref);
+      assert.deepEqual(disk(owner, id), [file, inboxFiles.get(id)].sort());
       assert.equal(message.folder, 'Rules');
       assert.equal(message.unread, false);
       assert.equal(message.attachments[0].id, file);
@@ -130,6 +137,8 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
       assert.throws(() => store.messages.get(owner, ref), { code: 'NOT_FOUND' });
       await assert.rejects(store.attachments.read(owner, ref, file), { code: 'NOT_FOUND' });
       assert.deepEqual(list(owner, id).map(m => m.subject), [owner + '-INBOX']);
+      assert.deepEqual(disk(owner, id), [inboxFiles.get(id)]);
+      assert.deepEqual(await store.attachments.read(owner, list(owner, id)[0].ref, inboxFiles.get(id)), Buffer.from([0, 1, 2, 255]));
       assert.deepEqual(store.sources.pendingSweeps(owner, id), []);
     }
   } finally {

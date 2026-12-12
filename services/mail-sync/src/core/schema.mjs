@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS assertion_nonces (
   owner_id TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(owner_id,nonce)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS assertion_expiry ON assertion_nonces(expires_at);
+CREATE TABLE IF NOT EXISTS attachment_writes (
+  owner_id TEXT NOT NULL, account_id TEXT NOT NULL, id TEXT NOT NULL,
+  PRIMARY KEY(owner_id,account_id,id),
+  FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE IF NOT EXISTS attachments (
   owner_id TEXT NOT NULL, account_id TEXT NOT NULL, ref TEXT NOT NULL, id TEXT NOT NULL,
   filename TEXT NOT NULL, content_type TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,

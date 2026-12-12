@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, symlinkSync, unlinkSync, writeFileSync, readdirSync } from 'node:fs';
+import { renameSync, rmdirSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixture, account, ingest, owner, foundation } from './helpers.mjs';
 
@@ -78,4 +79,53 @@ test('two slow authenticated request bodies cannot occupy the MIME parser slot',
     await assert.rejects(limits.request(async () => {}), { code: 'BUSY' });
     assert.equal(await limits.parse(async () => 'mime-progress'), 'mime-progress');
   } finally { release(); await Promise.all(pending); }
+});
+
+test('restart removes only the interrupted attachment, retaining committed bytes and unrelated files', async t => {
+  const { store, options } = await fixture(t);
+  account(store); ingest(store);
+  const ref = store.messages.list(owner).items[0].ref;
+  const dir = join(options.dataDir, owner, 'acc-1');
+  const saved = await store.attachments.put(owner, ref, { filename: 'saved', contentType: 'text/plain', chunks: ['complete'] });
+  const unrelated = '12345678-1234-4123-8123-123456789012';
+  writeFileSync(join(dir, unrelated), 'unrelated');
+  const moduleUrl = new URL('../../src/core/store.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { openStore } from ${JSON.stringify(moduleUrl)}
+    const [dbPath, dataDir, who, ref] = process.argv.slice(1);
+    const db = openStore({ dbPath, dataDir, masterKey: new Uint8Array(32).fill(7) });
+    async function* chunks() {
+      yield 'incomplete';
+      process.exit(29);
+    }
+    await db.attachments.put(who, ref, { filename: 'partial', contentType: 'text/plain', chunks: chunks() });
+  `, options.dbPath, options.dataDir, owner, ref], { timeout: 15000, windowsHide: true });
+  assert.equal(child.status, 29, child.stderr?.toString());
+  assert.equal(readdirSync(dir).length, 3);
+  const { openStore } = await foundation('core/store');
+  const reopened = openStore(options);
+  try {
+    reopened.attachments.cleanupStages('user-b', 'acc-1');
+    assert.equal(readdirSync(dir).length, 3);
+    // A failed cleanup must not consume the journal entry or follow an unexpected path.
+    const partial = readdirSync(dir).find(name => name !== saved.id && name !== unrelated);
+    const path = join(dir, partial);
+    renameSync(path, path + '.held');
+    mkdirSync(path);
+    assert.throws(() => reopened.attachments.cleanupStages(owner, 'acc-1'), { code: 'UNSAFE_PATH' });
+    rmdirSync(path);
+    renameSync(path + '.held', path);
+    const { createSyncEngine } = await foundation('sync/engine');
+    let filesAtConnect;
+    const engine = createSyncEngine({ store: reopened, registry: {
+      async open() { filesAtConnect = readdirSync(dir).sort(); throw new Error('offline') },
+    } });
+    const result = await engine.syncAccount({ ownerId: owner, accountId: 'acc-1' });
+    assert.equal(result.status, 'error');
+    assert.deepEqual(filesAtConnect, [saved.id, unrelated].sort());
+    reopened.attachments.cleanupStages(owner, 'acc-1');
+    assert.deepEqual(readdirSync(dir).sort(), [saved.id, unrelated].sort());
+    assert.equal((await reopened.attachments.read(owner, ref, saved.id)).toString(), 'complete');
+    assert.deepEqual(reopened.attachments.list(owner, ref), [saved]);
+  } finally { reopened.close() }
 });

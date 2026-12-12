@@ -10,7 +10,7 @@ import { text } from './validation.mjs';
 const MAX_ATTACHMENT = 25 * 1024 * 1024;
 const dto = r => ({ id: r.id, filename: r.filename, contentType: r.content_type, size: r.size, sha256: r.sha256 });
 
-export function createAttachments({ dataDir, run, all, get, messageRow }) {
+export function createAttachments({ dataDir, run, all, get, messageRow, transaction }) {
   const configured = resolve(dataDir);
   mkdirSync(configured, { recursive: true, mode: 0o700 });
   if (lstatSync(configured).isSymbolicLink()) fail('UNSAFE_PATH');
@@ -33,6 +33,8 @@ export function createAttachments({ dataDir, run, all, get, messageRow }) {
     }
     return current;
   }
+  const finishWrite = (who, accountId, id) =>
+    run('DELETE FROM attachment_writes WHERE owner_id=? AND account_id=? AND id=?', who, accountId, id);
   return {
     availableBytes() {
       const stat = statfsSync(root);
@@ -58,7 +60,21 @@ export function createAttachments({ dataDir, run, all, get, messageRow }) {
       }
     },
     cleanupStages(who, accountId) {
-      const dir = directory(who, accountId); if (!dir) return;
+      const dir = directory(who, accountId);
+      // An interrupted copy may already have its final filename. Never infer
+      // ownership from filenames alone, even when they look like UUIDs.
+      const pending = all('SELECT id FROM attachment_writes WHERE owner_id=? AND account_id=?', who, accountId);
+      for (const { id } of pending) transaction(() => {
+        if (!finishWrite(who, accountId, id).changes || !dir) return;
+        if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)) fail('UNSAFE_PATH');
+        const path = join(dir, id);
+        try {
+          const stat = lstatSync(path);
+          if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) fail('UNSAFE_PATH');
+          rmSync(path);
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      });
+      if (!dir) return;
       for (const name of readdirSync(dir)) if (/^\.stage-[a-f0-9-]{36}$/.test(name)) {
         const path = join(dir, name); const stat = lstatSync(path);
         if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) fail('UNSAFE_PATH');
@@ -121,6 +137,8 @@ export function createAttachments({ dataDir, run, all, get, messageRow }) {
       const id = randomUUID(); const path = join(dir, id); let handle; let created = false;
       try {
         handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600); created = true;
+        // Record the exclusive file before writing the first private byte.
+        run('INSERT INTO attachment_writes VALUES(?,?,?)', who, message.account_id, id);
         const digest = createHash('sha256'); let size = 0;
         for await (const chunk of chunks) {
           if (typeof chunk !== 'string' && !(chunk instanceof Uint8Array)) fail('INVALID_INPUT');
@@ -132,11 +150,19 @@ export function createAttachments({ dataDir, run, all, get, messageRow }) {
         await handle.sync(); await handle.close(); handle = null;
         directory(who, message.account_id);
         const sha256 = digest.digest('hex');
-        run('INSERT INTO attachments VALUES(?,?,?,?,?,?,?,?)', who, message.account_id, ref, id, filename, contentType, size, sha256);
+        transaction(() => {
+          if (!finishWrite(who, message.account_id, id).changes) fail('NOT_FOUND');
+          run('INSERT INTO attachments VALUES(?,?,?,?,?,?,?,?)', who, message.account_id, ref, id, filename, contentType, size, sha256);
+        });
         return { id, filename, contentType, size, sha256 };
       } catch (e) {
         if (handle) await handle.close();
-        if (created) await unlink(path).catch(() => {});
+        if (created) {
+          try {
+            if (directory(who, message.account_id) === dir) rmSync(path, { force: true });
+            finishWrite(who, message.account_id, id);
+          } catch { /* Retain the journal entry for the next sweep. */ }
+        }
         throw e;
       }
     },

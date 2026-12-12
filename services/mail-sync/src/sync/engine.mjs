@@ -17,9 +17,10 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
     let session;
     try {
       signal?.throwIfAborted();
-      session = await registry.open({ ownerId, account, signal });
       lease.check();
       store.attachments.cleanupStages(ownerId, accountId);
+      session = await registry.open({ ownerId, account, signal });
+      lease.check();
       const folders = (await session.folders()).filter(f => normal.has(f.kind));
       if (folders.length > 200) fail('CAPACITY_EXCEEDED');
       if (!folders.length || new Set(folders.map(f => f.id)).size !== folders.length) fail('SYNC_FAILED');
