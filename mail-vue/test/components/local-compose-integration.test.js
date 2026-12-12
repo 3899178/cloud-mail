@@ -56,6 +56,22 @@ function switchDraftOwner(database) {
 function openLocalDraft(subject, attachments = []) {
   w.vm.openDraft({ accountId: 1, sendEmail: boundary.owner.user.email, receiveEmail: [], subject, content: '<p>Draft body</p>', attachments })
 }
+async function chooseLocalFile() {
+  const input = w.get('input[type="file"]')
+  expect(input.element.multiple).toBe(true)
+  const click = vi.spyOn(input.element, 'click').mockImplementation(() => {})
+  try {
+    await w.get('.att-add').trigger('click')
+    expect(click).toHaveBeenCalledOnce()
+  } finally {
+    click.mockRestore()
+  }
+  return input
+}
+async function finishPicking(input, file) {
+  Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
+  await input.trigger('change')
+}
 
 describe('local draft persistence during account changes', () => {
   it('ignores a previous session’s save confirmation without changing the new draft editor', async () => {
@@ -113,6 +129,24 @@ describe('local draft persistence during account changes', () => {
     expect(w.get('[data-subject]').element.value).toBe('Keep unsaved text')
     expect(ElMessage).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'draftStorageErrorMsg', type: 'error' }))
   })
+
+  it('discards a file selection initiated before switching accounts', async () => {
+    openLocalDraft('Original draft')
+    const input = await chooseLocalFile()
+    switchDraftOwner(draftDatabase('new-owner@test'))
+    openLocalDraft('Current draft')
+    vi.useRealTimers()
+    const reader = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+    try {
+      await finishPicking(input, new File(['Synthetic text'], 'previous-owner.txt'))
+      await flushPromises()
+      expect(reader).not.toHaveBeenCalled()
+      expect(w.text()).not.toContain('previous-owner.txt')
+      expect(w.get('[data-subject]').element.value).toBe('Current draft')
+    } finally {
+      reader.mockRestore()
+    }
+  })
 })
 
 function rendered(html){const node=document.createElement('template');node.innerHTML=html;return node.content}
@@ -168,12 +202,9 @@ describe('real unified local bridge and rich writer',()=>{
   it('allows original plus newly selected local file bytes in the same legacy forward payload',async()=>{
     boundary.download.mockResolvedValue(originalStream());await quote('forward',source({text:'Body',attachments:[attachment]}))
     vi.useRealTimers()
-    const create=document.createElement.bind(document);let picker
-    const spy=vi.spyOn(document,'createElement').mockImplementation((tag,...args)=>{const node=create(tag,...args);if(tag==='input')picker=node;return node})
-    await w.get('.att-add').trigger('click');spy.mockRestore()
-    const adding=picker.onchange({target:{files:[new File([Uint8Array.from([11,0,254])],'new.bin',{type:'application/x-test'})]}})
-    await adding;await flushPromises()
-    expect(w.text()).toContain('new.bin')
+    const picker = await chooseLocalFile()
+    await finishPicking(picker, new File([Uint8Array.from([11,0,254])],'new.bin',{type:'application/x-test'}))
+    await vi.waitFor(() => expect(w.text()).toContain('new.bin'))
     await w.get('[data-recipient]').setValue('recipient@test');await w.get('[data-send]').trigger('click');await flushPromises()
     expect(boundary.payloads[0].attachments.map(att=>[att.filename,[...Buffer.from(att.content,'base64')]])).toEqual([['original.bin',[0,255,128,1,13,10,42]],['new.bin',[11,0,254]]])
   })

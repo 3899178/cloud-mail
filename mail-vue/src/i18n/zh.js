@@ -349,6 +349,8 @@ const zh = {
     pin: '置顶',
     s3Configuration: 'S3 配置',
     confirmDeletionOfContacts: '确认清除这些联系人吗？',
+    addAttachment: '添加附件',
+    attachmentReadErrorMsg: '附件读取失败，请重新选择文件',
     recentContacts: '最近联系人',
     selectContacts: '选中',
     forcePathStyleDesc: '路径样式访问，一些自建的对象存储需要打开',

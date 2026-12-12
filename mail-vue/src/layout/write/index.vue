@@ -47,9 +47,10 @@
         <tinyEditor :def-value="defValue" ref="editor" @change="change" @focus="focusChange" />
         <p v-if="sourceError" class="source-error" role="alert">{{sourceError}}</p>
         <div class="button-item">
-          <div class="att-add" @click="chooseFile">
+          <input ref="attachmentInput" type="file" multiple hidden @change="readSelectedFiles">
+          <button type="button" class="att-add" :aria-label="t('addAttachment')" @click="chooseFile">
             <Icon icon="iconamoon:attachment-fill" width="24" height="24"/>
-          </div>
+          </button>
           <div class="att-clear" @click="clearContent">
             <Icon icon="icon-park-outline:clear-format" width="24" height="24 "/>
           </div>
@@ -301,28 +302,32 @@ function delAtt(index) {
   form.attachments.splice(index, 1);
 }
 
+const attachmentInput = ref(null)
+let pendingSelection = null
+
 function chooseFile() {
-  const doc = document.createElement("input")
-  doc.setAttribute("type", "file")
-  doc.multiple = true;
-  doc.click()
-  doc.onchange = async (e) => {
-    const fileLease=session.lease(),revision=quoteRevision
+  const owner = session.lease()
+  const composer = sourceLease()
+  pendingSelection = () => owner.current() && composer.current()
+  attachmentInput.value.click()
+}
 
-    const fileList = e.target.files;
+async function readSelectedFiles({target}) {
+  const current = pendingSelection
+  pendingSelection = null
+  const files = Array.from(target.files ?? [])
+  target.value = ''
+  if (!current?.()) return
 
-    for (const file of fileList) {
-
-      const size = file.size
-      const filename = file.name
-      const contentType = file.type
-
+  for (const file of files) {
+    try {
       const content = await fileToBase64(file)
-      if(!fileLease.current()||revision!==quoteRevision)return
-      form.attachments.push({content, filename, size, contentType})
-
+      if (!current()) return
+      form.attachments.push({content, filename: file.name, size: file.size, contentType: file.type})
+    } catch {
+      if (!current()) return
+      ElMessage({type: 'error', message: t('attachmentReadErrorMsg')})
     }
-
   }
 }
 
@@ -827,6 +832,10 @@ async function close() {
         grid-template-columns: auto auto 1fr auto;
 
         .att-add {
+          border: 0;
+          padding: 0;
+          background: transparent;
+          color: inherit;
           cursor: pointer;
         }
 

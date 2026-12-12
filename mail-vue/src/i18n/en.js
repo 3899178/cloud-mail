@@ -349,6 +349,8 @@ const en = {
     pin: 'Pin',
     s3Configuration: 'S3 configuration',
     confirmDeletionOfContacts: 'Confirm clearing contacts?',
+    addAttachment: 'Add attachments',
+    attachmentReadErrorMsg: 'Could not read the attachment. Select the file again.',
     recentContacts: 'Recent contacts',
     selectContacts: 'Select',
     forcePathStyleDesc: 'Some self-hosted object storages require path-style access to be enabled',
