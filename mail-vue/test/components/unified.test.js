@@ -683,6 +683,43 @@ describe('returning to a hidden mail tab', () => {
     expect(useUnifiedStore().detail.unread).toBe(false)
     expect(api.request.mock.calls.filter(([path])=>path.endsWith('/read'))).toHaveLength(1)
   })
+  it.each(['before', 'after'])('resumes mailbox confirmation when navigating away %s the initial response', async timing => {
+    hidden = false
+    let finish
+    api.request.mockImplementation(async path => {
+      if(path === '/unified/messages') return page([message('pending')])
+      if(path.endsWith('/read')) return new Promise(resolve => { finish = resolve })
+      if(path === '/external/operations/read-1') return {operation:{id:'read-1',state:'succeeded'}}
+      return {message:message('pending')}
+    })
+    const pinia = createPinia()
+    const visit = () => {
+      const view = mount(Unified,{global:{plugins:[pinia]}})
+      wrappers.push(view)
+      return view
+    }
+    session.advance()
+    session.authenticated = true
+    const first = visit()
+    await flushPromises()
+    await first.get('[data-message-ref]').trigger('click')
+    await flushPromises()
+    await first.get('[data-mark-read]').trigger('click')
+    const acknowledge = () => finish({operation:{id:'read-1',state:'queued'}})
+    if(timing === 'after') { acknowledge(); await flushPromises() }
+    wrappers.splice(wrappers.indexOf(first),1)
+    first.unmount()
+    if(timing === 'before') { acknowledge(); await flushPromises() }
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(api.request.mock.calls.some(([path])=>path.includes('/operations/'))).toBe(false)
+    const second = visit()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(second.get('[data-mark-read]').element.disabled).toBe(false)
+    expect(useUnifiedStore().detail.unread).toBe(false)
+    expect(api.request.mock.calls.filter(([path])=>path.endsWith('/read'))).toHaveLength(1)
+    expect(api.request.mock.calls.filter(([path])=>path.includes('/operations/'))).toHaveLength(1)
+  })
   it('resumes a missed index retry without losing the applied search', async () => {
     api.request.mockResolvedValueOnce(page([])).mockRejectedValueOnce({code:'LOCAL_INDEX_NOT_READY'}).mockResolvedValue(page([message('found')]))
     const w=render(Unified)

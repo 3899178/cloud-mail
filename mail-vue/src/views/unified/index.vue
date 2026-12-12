@@ -101,10 +101,12 @@ watch(()=>store.operation,operation=>{
   cancelPoll?.()
   if(operation?.id && ['queued','running'].includes(operation.state) && polls++<30)cancelPoll=whenVisibleAfter(2000,()=>{if(alive&&viewLease.current()&&operation===store.operation)store.checkOperation()})
   else if(!operation||!['queued','running'].includes(operation.state))polls=0
-})
+},{immediate:true})
 function visible(){if(!document.hidden&&viewLease.current()&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})}
 onMounted(()=>{store.load();refreshTimer=setInterval(()=>{if(viewLease.current()&&!document.hidden&&!store.loading&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})},10000);document.addEventListener('visibilitychange',visible)})
-onBeforeUnmount(()=>{alive=false;cancelImport();store.listGeneration++;store.detailGeneration++;store.operationGeneration++;store.loading=false;cancelRetry?.();cancelPoll?.();clearInterval(refreshTimer);document.removeEventListener('visibilitychange',visible)})
+// The store owns the pending write across route changes. Session changes and
+// selecting another message still invalidate its response. Stop only view timers.
+onBeforeUnmount(()=>{alive=false;cancelImport();store.listGeneration++;store.detailGeneration++;store.loading=false;cancelRetry?.();cancelPoll?.();clearInterval(refreshTimer);document.removeEventListener('visibilitychange',visible)})
 </script>
 <style scoped>
 .unified-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--el-border-color);flex-shrink:0}.unified-search input{flex:1;min-width:160px}.unified-search input,.unified-search select{padding:8px;color:var(--el-text-color-primary);background:var(--el-bg-color);border:1px solid var(--el-border-color);border-radius:6px}.unified-search small{flex-basis:100%;overflow-wrap:anywhere;color:var(--el-text-color-secondary)}
