@@ -40,8 +40,10 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
     }
   }
   let store = initial;
-  function start() {
-    const registry = createProviderRegistry({ store, sessionFactory: args => {
+  function start(gates = new Map()) {
+    const registry = createProviderRegistry({ store, sessionFactory: async args => {
+      const gate = gates.get(args.account.id);
+      if (gate) await gate.promise;
       const port = args.config.imap.port;
       const provider = providers.get(port);
       return createImapSession({ ...args, clock: options.clock, tlsOptions: { ca: provider.ca },
@@ -140,6 +142,56 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
       assert.deepEqual(disk(owner, id), [inboxFiles.get(id)]);
       assert.deepEqual(await store.attachments.read(owner, list(owner, id)[0].ref, inboxFiles.get(id)), Buffer.from([0, 1, 2, 255]));
       assert.deepEqual(store.sources.pendingSweeps(owner, id), []);
+    }
+
+    // Force two overlapping polls on a cold pool. The second poll owns 49
+    // accounts and its first reconnect stalls until every other inbox updates.
+    await service.close();
+    tick(30001);
+    const first = Promise.withResolvers(), stalled = Promise.withResolvers();
+    service = start(new Map([[pairs[0][1], first], [pairs[1][1], stalled]]));
+    for (const [i, { state }] of [...providers.values()].entries()) {
+      const key = 'u' + i + '-overlap';
+      state.folders.get('INBOX').push({ uid: 2, key, subject: key, internalDate: oldDate,
+        raw: wireMime(key, 'body-' + key), unread: true, modseq: ++state.modseq });
+    }
+    for (const pair of pairs.slice(1)) store.accounts.setStatus(...pair, 'paused');
+    const started = performance.now(), before = count('metadataRows'), connections = count('connections');
+    const initialPoll = service.scheduler.tick();
+    try {
+      for (const pair of pairs.slice(1)) store.accounts.setStatus(...pair, 'active');
+      const nextPoll = service.scheduler.tick();
+      first.resolve();
+      await initialPoll;
+      await service.scheduler.tick();
+      assert.equal(store.accounts.get(...pairs[1]).status, 'connecting');
+      for (const [owner, id] of pairs) {
+        const received = list(owner, id).filter(m => m.subject === owner + '-overlap');
+        assert.equal(received.length, id === pairs[1][1] ? 0 : 1, id);
+      }
+      assert.equal(count('metadataRows') - before, 49);
+      assert.equal(count('connections') - connections, 49);
+      const beforeReleaseMs = Math.round(performance.now() - started);
+      stalled.resolve();
+      await nextPoll;
+      for (const [owner, id] of pairs) {
+        assert.equal(store.accounts.get(owner, id).status, 'active');
+        const items = list(owner, id);
+        assert.deepEqual(items.map(m => m.subject).sort(), [owner + '-INBOX', owner + '-overlap']);
+        const added = store.messages.get(owner, items.find(m => m.subject === owner + '-overlap').ref);
+        assert.ok(added.text.includes('body-' + owner + '-overlap'));
+        assert.equal(added.attachments.length, 1);
+        assert.deepEqual(await store.attachments.read(owner, added.ref, added.attachments[0].id), Buffer.from([0, 1, 2, 255]));
+        assert.deepEqual(disk(owner, id), [inboxFiles.get(id), added.attachments[0].id].sort());
+      }
+      assert.equal(count('metadataRows') - before, 50);
+      assert.equal(count('connections') - connections, 50);
+      console.log(JSON.stringify({ phase: 'overlapping reconnect', beforeReleaseMs,
+        fetched: count('metadataRows') - before, opened: count('connections') - connections,
+        ms: Math.round(performance.now() - started), peakRssKiB: process.resourceUsage().maxRSS }));
+    } finally {
+      first.resolve();
+      stalled.resolve();
     }
   } finally {
     await service.close();
