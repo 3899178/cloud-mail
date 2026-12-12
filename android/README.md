@@ -15,7 +15,13 @@ cd android
 ./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
 
-连接 Android 设备或启动模拟器后，运行 `./gradlew connectedDebugAndroidTest` 验证设备存储与退出后的状态隔离。
+在专用测试设备或模拟器上运行 `./gradlew connectedDebugAndroidTest`。测试会清空调试版设备绑定，并在 Android 13 及以上申请或授予调试版通知权限。要覆盖初始拒绝权限的情况，可先在系统设置中关闭调试版通知，再单独运行以下用例。
+
+```sh
+./gradlew connectedDebugAndroidTest "-Pandroid.testInstrumentationRunnerArguments.class=top.m3899178.cloudmail.DeviceStateTest#pollRetriesThenPostsOnlyTheCountAndClearsOnServerRevocation"
+```
+
+通知轮询测试模拟服务器响应，使用实际的设备存储和系统通知，检查断网重试、通知只显示数量、撤销后清除通知以及切换账号时的状态隔离。正式发布前还需用真机验证后台调度、实际网络连接和省电模式下的通知延迟。
 
 调试版本使用单独的安装包 ID。给调试构建加上 `-PcloudMailPreview=true` 可连接 Cloudflare 预览站。
 

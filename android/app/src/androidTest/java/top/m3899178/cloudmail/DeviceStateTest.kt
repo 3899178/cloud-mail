@@ -10,6 +10,7 @@ import android.webkit.URLUtil
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.NetworkType
+import androidx.work.ListenableWorker.Result
 import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
 import org.junit.After
@@ -123,6 +124,70 @@ class DeviceStateTest {
         assertEquals("a_b_c__+%.txt", attachmentSaveName(url, delimited, mime))
         assertEquals("report.txt", attachmentSaveName(url, "attachment; filename=\"report.txt\"", mime))
         assertEquals(URLUtil.guessFileName(url, null, mime), attachmentSaveName(url, null, mime))
+    }
+
+    @Test fun pollRetriesThenPostsOnlyTheCountAndClearsOnServerRevocation() {
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        MailNotificationWorker.createChannel(context)
+        val device = DeviceBinding("poll-device", "local-fixture", Long.MAX_VALUE, MailCursor(8, 4))
+        assertTrue(DeviceState.install(context, DeviceState.currentGeneration(), device))
+        fun poll(fetch: (DeviceBinding) -> MailUpdate) =
+            MailNotificationWorker.poll(context, { false }, fetch)
+        fun current() = notifications.activeNotifications
+            .firstOrNull { it.id == MailNotificationWorker.NOTIFICATION_ID }?.notification
+        if (Build.VERSION.SDK_INT >= 33 && !notifications.areNotificationsEnabled()) {
+            assertEquals(Result.success(), poll { error("Poll with denied permission") })
+            assertEquals(device, DeviceState.binding(context))
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+            )
+        }
+        assertTrue(MailNotificationWorker.canNotify(context))
+        assertEquals(Result.retry(), poll { throw java.io.IOException("offline") })
+        assertEquals(Result.retry(), poll { throw MailHttpStatus(503) })
+        assertEquals(device, DeviceState.binding(context))
+        assertNull(current())
+        val update = MailUpdate(3, MailCursor(9, 6))
+        var stopped = false
+        MailNotificationWorker.poll(context, { stopped }) { stopped = true; update }
+        assertEquals(device, DeviceState.binding(context))
+        assertNull(current())
+        assertEquals(Result.success(), poll { assertEquals(device, it); update })
+        awaitCondition("Production count notification should be posted") { current() != null }
+        val notice = requireNotNull(current())
+        assertEquals(context.getString(R.string.app_name), notice.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals(context.getString(R.string.new_mail_count, 3), notice.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals(Notification.VISIBILITY_PRIVATE, notice.visibility)
+        assertTrue(notice.flags and Notification.FLAG_AUTO_CANCEL != 0)
+        assertNotNull(notice.contentIntent)
+        assertEquals(device.copy(cursor = update.cursor), DeviceState.binding(context))
+        assertEquals(Result.success(), poll { throw MailHttpStatus(401) })
+        awaitCondition("Revocation should clear the posted count") { current() == null }
+        assertNull(DeviceState.binding(context))
+        assertEquals(Result.success(), poll { error("Poll after revocation") })
+    }
+
+    @Test fun oldPollCannotDeliverToOrUnbindAReplacementDevice() {
+        MailNotificationWorker.createChannel(context)
+        if (Build.VERSION.SDK_INT >= 33) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+            )
+        }
+        val old = DeviceBinding("old", "old-fixture", Long.MAX_VALUE, MailCursor(1, 1))
+        val next = old.copy(id = "new", token = "new-fixture")
+        for (revoked in listOf(false, true)) {
+            assertTrue(DeviceState.install(context, DeviceState.currentGeneration(), old))
+            MailNotificationWorker.poll(context, { false }) {
+                DeviceState.invalidate(context)
+                assertTrue(DeviceState.install(context, DeviceState.currentGeneration(), next))
+                if (revoked) throw MailHttpStatus(401)
+                MailUpdate(4, MailCursor(2, 4))
+            }
+            assertEquals(next, DeviceState.binding(context))
+            assertTrue(context.getSystemService(NotificationManager::class.java).activeNotifications
+                .none { it.id == MailNotificationWorker.NOTIFICATION_ID })
+        }
     }
 
     private fun awaitCondition(failure: String, condition: () -> Boolean) {
