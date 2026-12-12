@@ -8,8 +8,8 @@ import { createImapSession } from '../../src/providers/imap.mjs';
 import { createProviderRegistry } from '../../src/providers/registry.mjs';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
 
-for (const mode of ['disconnect', 'short', 'short-no-size']) {
-  test('interrupted IMAP attachment retries without committing partial bytes: ' + mode, async t => {
+for (const mode of ['disconnect', 'short', 'short-no-size', 'short-both-missing', 'wrong-tail', 'empty-tail']) {
+  test('interrupted IMAP attachment retries without committing partial bytes: ' + mode, { timeout: 15000 }, async t => {
     const { store, options } = await fixture(t);
     const { port, ca, state } = await imapFixture(t);
     const id = 'download';
@@ -35,11 +35,12 @@ for (const mode of ['disconnect', 'short', 'short-no-size']) {
       const raw = Buffer.from(wireMime('multipart').toString().replace('AAEC/w==', encoded));
       const inbox = state.folders.get('INBOX');
       inbox.push({ uid: 1, key: 'multipart', subject: 'multipart', raw, unread: true });
-      state.omitInventorySize = mode === 'short';
-      state.omitDownloadSize = mode === 'short-no-size';
+      const noSize = ['short-both-missing', 'wrong-tail', 'empty-tail'].includes(mode);
+      state.omitInventorySize = mode === 'short' || noSize;
+      state.omitDownloadSize = mode === 'short-no-size' || noSize;
       state.interrupt = mode;
       const interrupted = await sync();
-      assert.equal(state.interruptedAt, 65536);
+      assert.equal(state.interruptedAt, mode.endsWith('-tail') ? raw.length - 1 : 65536);
       assert.equal(interrupted.status, 'error');
       assert.deepEqual(store.checkpoints.get(owner, id, 'INBOX'), checkpoint);
       assert.deepEqual(store.messages.list(owner).items, []);
@@ -50,6 +51,8 @@ for (const mode of ['disconnect', 'short', 'short-no-size']) {
       assert.match(detail.text, /Original body/);
       const [attachment] = detail.attachments;
       assert.deepEqual(await store.attachments.read(owner, item.ref, attachment.id), original);
+      const probes = state.commands.filter(line => /BODY\.PEEK\[\]<\d+\.2>/i.test(line));
+      assert.equal(probes.length, noSize ? 2 : 0);
       assert.deepEqual(files(), [attachment.id]);
       assert.equal((await sync()).status, 'active');
       assert.equal(store.messages.list(owner).items.length, 1);

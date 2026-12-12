@@ -24,14 +24,27 @@ export async function parseMime(source, { stage, signal }) {
     else done(null, chunk);
   } });
   const input = pipeline(source, bounded, parser, { signal });
-  // Attach rejection handler immediately while attachment substreams are consumed.
-  input.catch(() => {});
+  // The MIME decoder exposes a separate stream for each attachment. A failed
+  // input pipeline can leave that stream waiting for a boundary forever.
+  let activePart, inputError;
+  input.catch(error => {
+    inputError = error;
+    activePart?.destroy();
+  });
   try {
     for await (const part of parser) {
       if (part.type === 'attachment') {
         if (attachments.length >= 100) fail('PAYLOAD_TOO_LARGE');
-        try { attachments.push({ filename: part.filename || 'attachment', contentType: part.contentType || 'application/octet-stream', staged: await stage(boundedAttachment(part.content, signal)) }); }
-        finally { part.release(); }
+        activePart = part.content;
+        try {
+          if (inputError) throw inputError;
+          attachments.push({ filename: part.filename || 'attachment', contentType: part.contentType || 'application/octet-stream', staged: await stage(boundedAttachment(part.content, signal)) });
+        } catch (error) {
+          throw inputError || error;
+        } finally {
+          activePart = null;
+          part.release();
+        }
       } else if (part.type === 'text') {
         text = part.text || ''; html = part.html || '';
         if (Buffer.byteLength(text) > 2 * 1024 * 1024 || Buffer.byteLength(html) > 2 * 1024 * 1024) fail('PAYLOAD_TOO_LARGE');

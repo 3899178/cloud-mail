@@ -82,12 +82,14 @@ export async function imapFixture(t) {
             if (partial) {
               const start = Number(partial[1] || 0); let chunk = m.raw.subarray(start, start + Number(partial[2] || m.raw.length));
               if (/RFC822\.SIZE/i.test(line) && !envelope && !state.omitDownloadSize) parts.push(`RFC822.SIZE ${m.raw.length}`);
-              if (state.interrupt && start >= 65536) {
+              if (state.interrupt && (state.interrupt.endsWith('-tail') ? partial[2] === '2' : start >= 65536)) {
                 const mode = state.interrupt;
                 state.interrupt = null;
                 state.interruptedAt = start;
                 if (mode === 'disconnect') { socket.destroy(); return; }
-                if (mode === 'short' || mode === 'short-no-size') chunk = chunk.subarray(0, 1024);
+                if (mode === 'wrong-tail') chunk = Buffer.from([chunk[0] ^ 255]);
+                else if (mode === 'empty-tail') chunk = Buffer.alloc(0);
+                else chunk = chunk.subarray(0, 1024);
               }
               socket.write(`* ${index + 1} FETCH (${parts.join(' ')} BODY[]<${start}> {${chunk.length}}\r\n`); socket.write(chunk); socket.write(')\r\n');
             } else { const response = `* ${index + 1} FETCH (${parts.join(' ')})\r\n`; if (/ENVELOPE/i.test(line)) state.metadataEgressBytes += Buffer.byteLength(response); socket.write(response); }

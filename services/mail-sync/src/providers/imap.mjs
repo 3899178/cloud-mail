@@ -180,12 +180,25 @@ export async function createImapSession({ account, config, auth, signal, endpoin
         const expected = message.rawSize || result.meta?.expectedSize;
         const content = result.content;
         const verified = Readable.from((async function* () {
-          let received = 0;
+          let received = 0, lastByte;
           for await (const chunk of content) {
             received += chunk.length;
+            if (chunk.length) lastByte = chunk[chunk.length - 1];
             yield chunk;
           }
-          if (Number.isSafeInteger(expected) && expected > 0 && received !== expected) fail('SYNC_FAILED');
+          if (Number.isSafeInteger(expected) && expected > 0) {
+            if (received !== expected) fail('SYNC_FAILED');
+          } else {
+            // No size in either response. Probe across the apparent EOF under
+            // the same mailbox lock. Requiring the last byte also distinguishes
+            // an absent response from a valid end of message.
+            if (!received) fail('SYNC_FAILED');
+            const tail = await client.fetchOne(message.id, {
+              uid: true, source: { start: received - 1, maxLength: 2 },
+            }, { uid: true });
+            if (String(tail?.uid) !== String(message.id) || tail?.source?.length !== 1 ||
+                tail.source[0] !== lastByte) fail('SYNC_FAILED');
+          }
         })(), { objectMode: false });
         verified.once('close', () => { content.destroy(); lock.release(); });
         return verified;

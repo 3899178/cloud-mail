@@ -46,3 +46,26 @@ test('valid MIME with coalesced decoder output reaches bounded staging with exac
   assert.equal(stagedChunks, 1);
   assert.deepEqual(readdirSync(join(options.dataDir, owner, a.id)), []);
 });
+
+test('upstream failure while staging an unfinished MIME part releases the attachment writer', { timeout: 3000 }, async t => {
+  const { store, options } = await fixture(t);
+  const a = account(store);
+  const written = Promise.withResolvers();
+  async function* raw() {
+    yield Buffer.from('Content-Type: multipart/mixed; boundary=lost\r\n\r\n--lost\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=lost.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n' + ('A'.repeat(76) + '\r\n').repeat(1500));
+    await written.promise;
+    throw new Error('upstream failure');
+  }
+  let chunksWritten = 0;
+  await assert.rejects(parseMime(Readable.from(raw()), {
+    stage: chunks => store.attachments.stage(owner, a.id, (async function* () {
+      for await (const chunk of chunks) {
+        yield chunk;
+        chunksWritten++;
+        written.resolve();
+      }
+    })()),
+  }), /upstream failure/);
+  assert.ok(chunksWritten > 0);
+  assert.deepEqual(readdirSync(join(options.dataDir, owner, a.id)), []);
+});
