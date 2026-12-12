@@ -483,3 +483,70 @@ describe('safe external body', () => {
     expect(w.html()).not.toContain('javascript:');expect(w.html()).not.toContain('escaped-tracker.test');expect(w.find('a[href="https://safe.example.test/path"]').exists()).toBe(true)
   })
 })
+
+describe('overlapping responses in unified search', () => {
+  function inbox() {
+    setActivePinia(createPinia())
+    session.advance()
+    session.authenticated = true
+    const store = useUnifiedStore()
+    store.setSearch('receipt', 'body')
+    store.items = [message('receipt')]
+    store.detail = {...message('receipt'), text: 'receipt body'}
+    return store
+  }
+
+  it.each(['read', 'trash'])('a late search refresh cannot undo a confirmed %s', async kind => {
+    const store = inbox()
+    let finish
+    api.request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({operation: {state: 'succeeded'}})
+    const pending = store.load({refresh:true})
+    await store.mutate(kind, 'receipt', {unread:false})
+    finish({...page([message('new'), message('receipt')]), nextCursor:'next'})
+    await pending
+    expect(store.items.map(row => row.ref)).toEqual(kind === 'trash' ? ['new'] : ['new','receipt'])
+    expect(store.nextCursor).toBe('next')
+    if (kind === 'trash') expect(store.detail).toBeNull()
+    else {
+      expect(store.items[1].unread).toBe(false)
+      expect(store.detail.unread).toBe(false)
+    }
+    // The next, independent source refresh may legitimately restore the message or change flags.
+    api.request.mockResolvedValueOnce(page([message('receipt')]))
+    await store.load({refresh:true})
+    expect(store.items).toEqual([message('receipt')])
+  })
+
+  it('a failed or queued trash request leaves refreshed mail visible', async () => {
+    const store = inbox()
+    let finish
+    api.request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({operation:{id:'job',state:'queued'}})
+      .mockResolvedValueOnce({operation:{id:'job',state:'failed'}})
+    const pending = store.load({refresh:true})
+    await store.mutate('trash','receipt')
+    expect(store.items).toHaveLength(1)
+    await store.checkOperation()
+    finish(page([message('receipt')]))
+    await pending
+    expect(store.operation.state).toBe('failed')
+    expect(store.items).toEqual([message('receipt')])
+    expect(store.detail.ref).toBe('receipt')
+  })
+
+  it('a late status poll cannot revert a successful action to running', async () => {
+    const store = inbox()
+    let finish
+    api.request.mockResolvedValueOnce({operation:{id:'job',state:'queued'}})
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({operation:{id:'job',state:'succeeded'}})
+    await store.mutate('read','receipt',{unread:false})
+    const slow = store.checkOperation()
+    await store.checkOperation()
+    finish({operation:{id:'job',state:'running'}})
+    await slow
+    expect(store.operation.state).toBe('succeeded')
+    expect(store.detail.unread).toBe(false)
+  })
+})

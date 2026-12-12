@@ -4,11 +4,12 @@ import { request } from '@/request/unified.js'
 import { parseMailSearch } from '../../../shared/unified-mail/search.mjs'
 const codeOf = e => e?.response?.data?.error?.code || e?.error?.code || e?.code || 'REQUEST_FAILED'
 const quiet = e => ['STALE_SESSION','ERR_CANCELED','AbortError'].includes(codeOf(e))
+const terminal = operation => ['succeeded','failed'].includes(operation?.state)
 const newer = (a,b) => a.receivedAt>b.receivedAt || (a.receivedAt===b.receivedAt && a.ref>b.ref)
 export const useUnifiedStore = defineStore('unified', {
   // Never persisted: source refs, bodies, upload capabilities and credentials.
   state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false,
-    nextCursor:null, incomplete:false, resetRequired:false, sources:{}, loading:false, error:'', detailError:'',
+    nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
     operation:null, operationError:'', listGeneration:0, detailGeneration:0, operationGeneration:0, accountGeneration:0 }),
   actions: {
     setSearch(text,field='all') {
@@ -22,7 +23,7 @@ export const useUnifiedStore = defineStore('unified', {
     },
     clearMessages() {
       this.listGeneration++; this.detailGeneration++; this.operationGeneration++
-      this.items=[]; this.detail=null; this.nextCursor=null
+      this.items=[]; this.listChanges=[]; this.detail=null; this.nextCursor=null
       this.error=''; this.detailError=''; this.operation=null; this.operationError=''; this.loading=false
       this.incomplete=false; this.resetRequired=false; this.sources={}
     },
@@ -45,7 +46,7 @@ export const useUnifiedStore = defineStore('unified', {
       const query={source:this.selection.source,limit:50}
       if(this.search.text){query.search=this.search.text;query.searchField=this.search.field}
       if(this.selection.accountId!==null)query.accountId=this.selection.accountId
-      this.loading=true; this.error=''
+      this.listChanges=[]; this.loading=true; this.error=''
       try {
         const firstQuery=append?{...query,cursor:this.nextCursor}:query
         let data=await request('/unified/messages',{query:firstQuery,signal:lease.signal})
@@ -77,7 +78,16 @@ export const useUnifiedStore = defineStore('unified', {
           fresh.push(...data.items)
         }
         const rows=keepPreviousPages?[...this.items,...fresh]:fresh
-        this.items=[...new Map(rows.map(m=>[m.ref,m])).values()]
+        const byRef=new Map(rows.map(m=>[m.ref,m]))
+        // Preserve confirmed changes only across the request that raced them.
+        // Later snapshots remain authoritative for source-side restores and flags.
+        for(const change of this.listChanges) {
+          if(change.kind==='trash')byRef.delete(change.ref)
+          else if(change.kind==='read' && byRef.has(change.ref)) {
+            byRef.set(change.ref,{...byRef.get(change.ref),unread:change.unread})
+          }
+        }
+        this.items=[...byRef.values()]
         this.incomplete=!!data.incomplete; this.resetRequired=!!data.resetRequired
         this.sources=data.sources; this.nextCursor=data.resetRequired?null:data.nextCursor
         if(this.detail && !keepPreviousPages) {
@@ -86,7 +96,7 @@ export const useUnifiedStore = defineStore('unified', {
           if(!row || this.detailError)await this.revalidateDetail(lease,generation)
         }
       } catch(e) { if(lease.current() && generation===this.listGeneration && !quiet(e))this.error=codeOf(e) }
-      finally { if(lease.current() && generation===this.listGeneration)this.loading=false }
+      finally { if(lease.current() && generation===this.listGeneration){this.loading=false;this.listChanges=[]} }
     },
     async revalidateDetail(lease,listGeneration) {
       const ref=this.detail?.ref, generation=this.detailGeneration, operationGeneration=this.operationGeneration
@@ -118,8 +128,11 @@ export const useUnifiedStore = defineStore('unified', {
       } catch(e) { if(lease.current() && generation===this.detailGeneration && !quiet(e))this.detailError=codeOf(e) }
     },
     applyOperation(operation, context) {
+      this.operationError=''
       this.operation={...operation,context}
+      if(terminal(operation))this.operationGeneration++
       if(operation.state!=='succeeded')return
+      if(this.loading)this.listChanges.push(context)
       if(context.kind==='trash') {
         this.items=this.items.filter(m=>m.ref!==context.ref)
         if(this.detail?.ref===context.ref)this.detail=null
@@ -139,7 +152,7 @@ export const useUnifiedStore = defineStore('unified', {
       } catch(e) { if(lease.current() && generation===this.operationGeneration && !quiet(e)) {this.operation=null;this.operationError=codeOf(e)} }
     },
     async checkOperation() {
-      if(!this.operation?.id)return
+      if(!this.operation?.id || terminal(this.operation))return
       const lease=session.lease(), generation=this.operationGeneration, previous=this.operation
       try {
         const data=await request(`/external/operations/${encodeURIComponent(previous.id)}`,{signal:lease.signal})
