@@ -36,6 +36,9 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
       if (!Array.isArray(catalog) || catalog.length > 20000 || !Array.isArray(checkpoints) || checkpoints.length > 200 || !Array.isArray(expectedFolders) || !expectedFolders.length) fail('INVALID_INPUT');
       const expected = new Set(expectedFolders.map(f => text(f, 1024)));
       if (expected.size !== expectedFolders.length || checkpoints.length !== expected.size || new Set(checkpoints.map(c => c.folder)).size !== expected.size || checkpoints.some(c => !expected.has(c.folder))) fail('INCOMPLETE_SWEEP');
+      // Account for the array brackets and commas without building a second full JSON string.
+      let bytes = 2 + Math.max(0, catalog.length - 1);
+      const present = new Set();
       const clean = catalog.map(c => {
         text(c.folder, 1024); text(c.uidValidity, 128); text(c.remoteId, 512); text(c.sourceId, 512); text(c.fingerprint, 2048, true);
         if (!expected.has(c.folder)) fail('INCOMPLETE_SWEEP');
@@ -43,29 +46,45 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
         if (typeof c.admitted !== 'boolean' || typeof c.unread !== 'boolean') fail('INVALID_INPUT');
         integer(c.receivedAt);
         if (c.messageId !== undefined) text(c.messageId, 8192, true);
-        return { folder: c.folder, uidValidity: c.uidValidity, remoteId: c.remoteId, sourceId: c.sourceId, fingerprint: c.fingerprint, stableId: c.stableId, messageId: c.messageId, admitted: c.admitted, unread: c.unread, receivedAt: c.receivedAt };
+        const value = JSON.stringify({ folder: c.folder, uidValidity: c.uidValidity, remoteId: c.remoteId, sourceId: c.sourceId, fingerprint: c.fingerprint, stableId: c.stableId, messageId: c.messageId, admitted: c.admitted, unread: c.unread, receivedAt: c.receivedAt });
+        bytes += Buffer.byteLength(value);
+        if (bytes > 8 * 1024 * 1024) fail('CAPACITY_EXCEEDED');
+        if (c.admitted) present.add(c.sourceId);
+        return { location: JSON.stringify([c.folder, c.uidValidity, c.remoteId]), value, sourceId: c.sourceId, admitted: c.admitted, folder: c.folder, unread: c.unread };
       });
-      if (Buffer.byteLength(JSON.stringify(clean)) > 8 * 1024 * 1024) fail('CAPACITY_EXCEEDED');
-      const present = new Set(clean.filter(c => c.admitted).map(c => c.sourceId));
-      // Only previously cataloged messages are candidates, never a blanket account query.
-      const deleted = [...new Set(this.identities(who, accountId).filter(c => c.admitted && !present.has(c.sourceId)).map(c => refFor(accountId, c.sourceId)))];
       const sweepId = randomUUID();
       transaction(() => {
-        const previous = new Map(all('SELECT location,value FROM source_catalog WHERE owner_id=? AND account_id=?', who, accountId).map(r => [r.location, r.value]));
+        const previous = new Map();
+        for (const row of all('SELECT location,value FROM source_catalog WHERE owner_id=? AND account_id=?', who, accountId)) {
+          previous.set(row.location, row.value);
+        }
+        const partial = new Set(all('SELECT source_id FROM hydration_journal WHERE owner_id=? AND account_id=?', who, accountId).map(r => r.source_id));
+        const deleted = new Set();
+        // Committed identities override incomplete hydration, including historical entries.
+        function considerOld({ sourceId, admitted }) {
+          partial.delete(sourceId);
+          if (admitted && !present.has(sourceId)) deleted.add(refFor(accountId, sourceId));
+        }
         for (const c of clean) {
-          const location = JSON.stringify([c.folder, c.uidValidity, c.remoteId]); const value = JSON.stringify(c);
-          const changed = previous.get(location) !== value;
+          const { location, value } = c;
+          const old = previous.get(location);
+          const changed = old !== value;
+          if (old !== undefined) considerOld(changed ? JSON.parse(old) : c);
           previous.delete(location);
           if (changed) run('INSERT INTO source_catalog VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,location) DO UPDATE SET value=excluded.value', who, accountId, location, value);
           if (c.admitted) run('UPDATE messages SET unread=?,folder=? WHERE owner_id=? AND ref=? AND (unread<>? OR folder<>?)', Number(c.unread), c.folder, who, refFor(accountId, c.sourceId), Number(c.unread), c.folder);
         }
-        for (const location of previous.keys()) run('DELETE FROM source_catalog WHERE owner_id=? AND account_id=? AND location=?', who, accountId, location);
+        for (const [location, value] of previous) {
+          considerOld(JSON.parse(value));
+          run('DELETE FROM source_catalog WHERE owner_id=? AND account_id=? AND location=?', who, accountId, location);
+        }
+        for (const id of partial) if (!present.has(id)) deleted.add(refFor(accountId, id));
         for (const c of checkpoints) {
           text(c.folder, 1024); text(c.cursor, 8192, true); text(c.uidValidity, 128); integer(c.baselineAt);
           if (c.auditAt !== undefined) integer(c.auditAt);
           run('INSERT INTO checkpoints VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET value=excluded.value', who, accountId, c.folder, JSON.stringify({ cursor: c.cursor, uidValidity: c.uidValidity, baselineAt: c.baselineAt, ...(c.auditAt !== undefined ? { auditAt: c.auditAt } : {}) }));
         }
-        run('INSERT INTO completed_sweeps VALUES(?,?,?,?)', who, accountId, sweepId, JSON.stringify(deleted));
+        run('INSERT INTO completed_sweeps VALUES(?,?,?,?)', who, accountId, sweepId, JSON.stringify([...deleted]));
         run('INSERT INTO sync_baselines VALUES(?,?,?) ON CONFLICT DO NOTHING', who, accountId, accountRow(who, accountId).created_at);
         run('DELETE FROM hydration_journal WHERE owner_id=? AND account_id=?', who, accountId);
       });
@@ -76,8 +95,9 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
       accountRow(who, accountId); identifier(sweepId);
       const sweep = get('SELECT targets FROM completed_sweeps WHERE owner_id=? AND account_id=? AND id=?', who, accountId, sweepId);
       if (!sweep) fail('INCOMPLETE_SWEEP');
-      const present = new Set(this.catalog(who, accountId).filter(c => c.admitted).map(c => refFor(accountId, c.sourceId)));
-      for (const ref of JSON.parse(sweep.targets)) {
+      const targets = JSON.parse(sweep.targets);
+      const present = targets.length ? new Set(this.catalog(who, accountId).filter(c => c.admitted).map(c => refFor(accountId, c.sourceId))) : null;
+      for (const ref of targets) {
         if (present.has(ref)) continue;
         const row = get('SELECT account_id FROM messages WHERE owner_id=? AND ref=?', who, ref);
         if (!row) continue;

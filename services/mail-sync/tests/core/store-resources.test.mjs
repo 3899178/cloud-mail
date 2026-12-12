@@ -51,3 +51,85 @@ test('unchanged complete catalog sweep performs no source_catalog writes and cha
   assert.deepEqual(store.sources.catalog('alpha', 'shared').map(c => [c.remoteId, c.unread]), [['2', false], ['3', true]]);
   db.close();
 });
+
+test('unchanged 10k history needs one catalog read per commit and none for empty pruning', async t => {
+  const { store } = await fixture(t);
+  account(store, 'alpha', 'shared');
+  const catalog = Array.from({ length: 10000 }, (_, n) => ({
+    folder: 'Archive', uidValidity: '1', remoteId: String(n + 1), sourceId: 's-' + n,
+    fingerprint: 'f-' + n, receivedAt: n, admitted: false, unread: false,
+  }));
+  const cycle = () => {
+    const id = store.sources.commit('alpha', 'shared', { catalog, expectedFolders: ['Archive'],
+      checkpoints: [{ folder: 'Archive', uidValidity: '1', cursor: 'cursor', baselineAt: 1 }] });
+    store.sources.prune('alpha', 'shared', id);
+  };
+  cycle();
+  const prepare = DatabaseSync.prototype.prepare;
+  // The store caches prepared statements. Count actual executions on cached handles.
+  const db = new DatabaseSync(':memory:');
+  const proto = Object.getPrototypeOf(prepare.call(db, 'SELECT 1'));
+  db.close();
+  const all = proto.all;
+  let reads = 0;
+  proto.all = function (...args) {
+    if (/FROM source_catalog\b/i.test(this.sourceSQL)) reads++;
+    return all.apply(this, args);
+  };
+  t.after(() => { proto.all = all; });
+  const start = performance.now();
+  for (let i = 0; i < 5; i++) cycle();
+  t.diagnostic('5 unchanged 10k commits + prune: ' + Math.round(performance.now() - start) + ' ms, reads=' + reads);
+  assert.equal(reads, 5);
+  assert.deepEqual(store.sources.pendingSweeps('alpha', 'shared'), []);
+  assert.equal(store.sources.catalog('alpha', 'shared').length, 10000);
+});
+
+test('delayed pruning distinguishes replacement, restored, historical and journal-only identities across tenants', async t => {
+  const { store } = await fixture(t);
+  const ids = ['replaced', 'restored', 'historical', 'partial', 'replacement', 'unrelated'];
+  for (const who of ['alpha', 'beta']) {
+    account(store, who, 'shared');
+    ingest(store, who, 'shared', ids.map(id => ({ ...mail(id), subject: id })));
+  }
+  const row = (sourceId, remoteId, admitted = true) => ({
+    folder: 'Archive', uidValidity: '1', remoteId, sourceId, fingerprint: sourceId,
+    receivedAt: 1000, admitted, unread: true,
+  });
+  const commit = catalog => store.sources.commit('alpha', 'shared', { catalog, expectedFolders: ['Archive'],
+    checkpoints: [{ folder: 'Archive', uidValidity: '1', cursor: 'cursor', baselineAt: 1 }] });
+  const prune = id => store.sources.prune('alpha', 'shared', id);
+  const historical = row('historical', '3', false);
+  prune(commit([row('replaced', '1'), row('restored', '2'), historical]));
+  store.sources.journal('alpha', 'shared', row('partial', '4'));
+  store.sources.journal('alpha', 'shared', row('historical', '5'));
+  const delayed = commit([row('replacement', '1'), historical]);
+  prune(commit([row('replacement', '1'), row('restored', '6'), historical]));
+  prune(delayed);
+  const subjects = who => store.messages.list(who).items.map(m => m.subject).sort();
+  assert.deepEqual(subjects('alpha'), ['historical', 'replacement', 'restored', 'unrelated']);
+  assert.deepEqual(subjects('beta'), [...ids].sort());
+  assert.throws(() => prune(delayed), { code: 'INCOMPLETE_SWEEP' });
+});
+
+test('catalog byte limit includes separators, multibyte characters and JSON escaping before a checkpoint advances', async t => {
+  const { store } = await fixture(t);
+  account(store, 'alpha', 'shared');
+  const catalog = Array.from({ length: 1024 }, (_, i) => ({
+    folder: 'Archive', uidValidity: '1', remoteId: String(i), sourceId: 's-' + i,
+    fingerprint: '邮件"\\', messageId: '', receivedAt: i, admitted: false, unread: true,
+  }));
+  let remaining = 8 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(catalog));
+  for (const row of catalog) {
+    row.messageId = 'x'.repeat(Math.min(8191, remaining));
+    remaining -= row.messageId.length;
+  }
+  assert.equal(remaining, 0);
+  const commit = cursor => store.sources.commit('alpha', 'shared', { catalog, expectedFolders: ['Archive'],
+    checkpoints: [{ folder: 'Archive', uidValidity: '1', cursor, baselineAt: 1 }] });
+  const id = commit('exact');
+  catalog[0].messageId += 'x';
+  assert.throws(() => commit('over'), { code: 'CAPACITY_EXCEEDED' });
+  assert.equal(store.checkpoints.get('alpha', 'shared', 'Archive').cursor, 'exact');
+  assert.deepEqual(store.sources.pendingSweeps('alpha', 'shared'), [id]);
+});
