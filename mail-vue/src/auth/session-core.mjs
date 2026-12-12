@@ -27,12 +27,13 @@ export function createSession({
       controller = new AbortController();
       return this.lease();
     },
-    reset() {
+    reset({ preserveDevice = false } = {}) {
       this.advance();
       this.authenticated = false;
       this.csrfToken = null;
-      storage.removeItem('token');
-      onInvalidated?.();
+      try { storage.removeItem('token'); }
+      catch { /* Storage restrictions must not prevent session and cache cleanup. */ }
+      if (!preserveDevice) onInvalidated?.();
       this.onReset?.();
     },
     async adopt(token) {
@@ -71,11 +72,17 @@ export function createSession({
           signal: lease.signal,
           credentials: 'same-origin'
         });
+        lease.assertCurrent();
+        if (response.status === 401) {
+          onInvalidated?.();
+          return;
+        }
         const result = await response.json();
         lease.assertCurrent();
-        this.authenticated = response.ok && result.code === 200;
-        this.csrfToken = this.authenticated ? result.data.csrfToken : null;
-        if (response.status === 401) onInvalidated?.();
+        if (response.ok && result.code === 200 && result.data?.csrfToken) {
+          this.csrfToken = result.data.csrfToken;
+          this.authenticated = true;
+        }
       } catch (error) {
         lease.assertCurrent();
         throw error;

@@ -30,13 +30,14 @@ export function createNativeDeviceBridge({ session, fetcher, send }) {
           headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': session.csrfToken },
           body: JSON.stringify({ label: 'Cloud Mail Android', challenge }),
         });
-        const payload = await response.json();
         lease.assertCurrent();
-        const code = payload.data?.code;
         if (response.status === 401) {
           session.reset();
           return;
         }
+        const payload = await response.json();
+        lease.assertCurrent();
+        const code = payload.data?.code;
         if (!response.ok || payload.code !== 200 || typeof code !== 'string' || !code.length || code.length > 2048) {
           throw new Error('DEVICE_ENROLLMENT_FAILED');
         }

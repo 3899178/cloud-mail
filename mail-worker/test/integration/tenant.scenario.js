@@ -1,3 +1,6 @@
+import { createSession } from '../../../mail-vue/src/auth/session-core.mjs';
+import { createNativeDeviceBridge } from '../../../mail-vue/src/auth/native-device.mjs';
+import { createOwnerSession } from '../../../mail-vue/src/auth/owner-session.mjs';
 import Kv from '../../src/const/kv-const';
 import jwt from '../../src/utils/jwt-utils';
 import { it, expect } from 'vitest';
@@ -218,4 +221,64 @@ it('binds Android notification access to the owner, device and web session', asy
   expect((await request('/session', { headers: sibling })).status).toBe(401);
   connectSyncFixture();
   expect((await nativePoll(siblingDevice)).status).toBe(401);
+});
+
+it('keeps native polling across a profile outage and stops it after the cookie session ends', async () => {
+  await fixture();
+  connectSyncFixture();
+  // Only the browser cookie jar and Android message transport are simulated.
+  let cookie;
+  const sent = [];
+  const fetcher = async (path, init) => {
+    const headers = new Headers(init.headers);
+    headers.set('Origin', origin);
+    if (cookie) headers.set('Cookie', cookie);
+    const response = await worker.fetch(new Request(origin + path, { ...init, headers }), env, {});
+    const set = response.headers.get('Set-Cookie');
+    if (set) cookie = set.split(';')[0];
+    return response;
+  };
+  const session = createSession({
+    storage: { getItem: () => null, removeItem() {} }, base: '/api', fetcher,
+    onInvalidated: () => bridge.invalidate(),
+  });
+  const bridge = createNativeDeviceBridge({ session, fetcher, send: message => sent.push(message) });
+  const owner = createOwnerSession({
+    session, router: {}, userStore: { $reset() {} }, accountStore: { $reset() {} }, caches: [], routesFor: () => [],
+  });
+  await auth(2);
+  const info = await env.kv.get(Kv.AUTH_INFO + '2', { type: 'json' });
+  const token = crypto.randomUUID();
+  info.tokens = [token];
+  await env.kv.put(Kv.AUTH_INFO + '2', JSON.stringify(info));
+  await session.adopt('Bearer ' + await jwt.generateToken({ env }, { userId: 2, token }));
+  expect(sent.splice(0)).toEqual([{ type: 'invalidate' }]);
+  const verifier = 'v'.repeat(43);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const challenge = btoa(String.fromCharCode(...digest)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+  const bind = () => bridge.handle(JSON.stringify({ type: 'challenge', id: 'test-phone', challenge }));
+  await bind();
+  expect(sent).toEqual([{ type: 'exchange', id: 'test-phone', code: expect.any(String) }]);
+  const { code } = sent.shift();
+  const exchange = await request('/devices/exchange', { method: 'POST', body: { code, verifier } });
+  expect(exchange.status).toBe(201);
+  const device = (await exchange.json()).data;
+  const poll = () => worker.fetch(new Request(origin + '/api/devices/notifications', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + device.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cursor: device.cursor }),
+  }), env, {});
+  await expect(owner.load(async () => { throw { response: { status: 503 } }; })).rejects.toBeDefined();
+  expect(session.authenticated).toBe(false);
+  expect(sent).toEqual([]);
+  expect((await poll()).status).toBe(200);
+  await session.bootstrap();
+  expect(session.authenticated).toBe(true);
+  expect(sent).toEqual([]);
+  // End the session elsewhere. The stale WebView first learns about it on the next bind.
+  const logout = await request('/logout', { method: 'DELETE', headers: { Cookie: cookie, 'X-CSRF-Token': session.csrfToken } });
+  expect(logout.status).toBe(200);
+  await bind();
+  expect(sent).toEqual([{ type: 'invalidate' }]);
+  expect(session.authenticated).toBe(false);
+  expect((await poll()).status).toBe(401);
 });

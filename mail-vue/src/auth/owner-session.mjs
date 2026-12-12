@@ -26,7 +26,14 @@ export function createOwnerSession({
         installPermissionRoutes(router, routesFor(user.permKeys));
         return user;
       } catch (error) {
-        if (lease.current()) session.reset();
+        if (lease.current()) {
+          // A failed profile request cannot populate this view. Only a confirmed
+          // sign-out or invalid session should also remove device access.
+          const status = error?.response?.status ?? error?.code;
+          const transient = ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT'].includes(status) ||
+            status === 408 || status === 429 || (Number.isInteger(status) && status >= 500 && status < 600);
+          session.reset({ preserveDevice: transient });
+        }
         throw error;
       }
     }
