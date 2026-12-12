@@ -239,3 +239,35 @@ it('unified local send delivers through the existing local channel and refuses a
  body.accountId='1';const r=await req('/unified/messages/send',{method:'POST',body:JSON.stringify(body)});const response=await r.json();expect(response.data?.operation.state).toBe('succeeded');
  const received=await env.db.prepare("SELECT subject,text FROM email WHERE user_id=2 AND type=0").first();expect(received).toMatchObject({subject:'local send',text:'retained local delivery'});
 });
+
+it('checks current owner status before accepting cached browser or bearer sessions', async () => {
+ const exchange = await req('/session/exchange', { method: 'POST', headers: { Origin: origin } });
+ const cookie = exchange.headers.get('Set-Cookie').split(';')[0];
+ const other = await auth(2);
+ env.MAIL_SYNC_GATEWAY_KEY = '07'.repeat(32);
+ env.MAIL_SYNC_URL = 'https://sync.example.test';
+ let calls = 0;
+ env.MAIL_SYNC = { fetch: async () => { calls++; return Response.json({ accounts: [] }); } };
+ for (const sql of ['UPDATE user SET status=1 WHERE user_id=1',
+   'UPDATE user SET status=0,is_del=1 WHERE user_id=1', 'DELETE FROM user WHERE user_id=1']) {
+   await env.db.prepare(sql).run();
+   expect((await req('/external/accounts')).status).toBe(401);
+   expect((await app.request(origin + '/session', { headers: { Cookie: cookie } }, env)).status).toBe(401);
+   expect((await req('/session', { headers: { Authorization: other } })).status).toBe(200);
+ }
+ expect(calls).toBe(0);
+});
+
+it('stops an in-flight OAuth binding when its resolved owner is no longer active', async () => {
+ env.MAIL_SYNC_GATEWAY_KEY = '07'.repeat(32);
+ env.MAIL_SYNC_URL = 'https://sync.example.test';
+ const calls = [];
+ env.MAIL_SYNC = { fetch: async request => {
+   calls.push(new URL(request.url).pathname);
+   return Response.json({ ownerId: '2', accountId: 'fixture', provider: 'gmail' });
+ } };
+ await env.db.prepare('UPDATE user SET status=1 WHERE user_id=2').run();
+ const result = await app.request(origin + '/external/oauth/google/callback?state=fixture&code=fixture', {}, env);
+ expect(result.status).toBe(401);
+ expect(calls).toEqual(['/v1/oauth/resolve']);
+});

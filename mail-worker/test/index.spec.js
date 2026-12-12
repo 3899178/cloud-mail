@@ -1,14 +1,8 @@
-import { env } from 'cloudflare:test';
-import { describe, it, expect, vi } from 'vitest';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
 import app from '../src/hono/webs';
-import jwt from '../src/utils/jwt-utils';
-import Kv from '../src/const/kv-const';
+import { auth, env, fixture } from './fixture';
 const origin = 'https://mail.example.test';
-async function auth(userId=1) {
- const token = `uuid-${userId}`;
- await env.kv.put(Kv.AUTH_INFO + userId, JSON.stringify({tokens:[token],user:{userId,email:`u${userId}@example.test`},refreshTime:new Date().toISOString()}));
- return jwt.generateToken({env},{userId,token});
-}
+beforeEach(async () => { await fixture(); });
 const req = (path, init={}) => app.request(origin + path, init, env);
 describe('browser session security', () => {
  it('exchanges raw legacy JWT into secure cookie and accepts Bearer', async () => {

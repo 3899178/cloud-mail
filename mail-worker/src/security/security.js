@@ -7,7 +7,7 @@ import userService from '../service/user-service';
 import permService from '../service/perm-service';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
-import { requestToken, enforceCookieWrite, sameOrigin, callbackPaths, nativeDevicePaths } from './session';
+import { activeOwner, requestToken, enforceCookieWrite, sameOrigin, callbackPaths, nativeDevicePaths } from './session';
 
 const exclude = [
 	'/login',
@@ -131,7 +131,8 @@ app.use('*', async (c, next) => {
 		throw new BizError(t('authExpired'), 401);
 	}
 
-	if (!authInfo.tokens.includes(token)) {
+	if (!Array.isArray(authInfo.tokens) || !authInfo.tokens.includes(token) ||
+		String(authInfo.user?.userId) !== String(userId) || !(await activeOwner(c, userId))) {
 		throw new BizError(t('authExpired'), 401);
 	}
 

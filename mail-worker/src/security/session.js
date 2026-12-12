@@ -5,6 +5,12 @@ import { fail } from '../../../shared/unified-mail/index.mjs';
 export const SESSION_COOKIE = '__Host-cloud-mail';
 export const callbackPaths = new Set(['/external/oauth/google/callback', '/external/oauth/microsoft/callback']);
 export const nativeDevicePaths = new Set(['/devices/exchange', '/devices/notifications']);
+export async function activeOwner(c, userId) {
+  if (!/^[1-9]\d{0,15}$/.test(String(userId)) || !Number.isSafeInteger(Number(userId))) return false;
+  // Login cache invalidation and the user record can propagate independently.
+  const row = await c.env.db.prepare('SELECT 1 FROM user WHERE user_id=? AND is_del=0 AND status=0').bind(userId).first();
+  return Boolean(row);
+}
 export function requestToken(c) {
   const authorization = c.req.header('Authorization');
   if (authorization !== undefined) return authorization.replace(/^Bearer\s+/i, '');

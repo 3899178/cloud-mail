@@ -4,7 +4,7 @@ import Kv from '../const/kv-const';
 import constant from '../const/constant';
 import result from '../model/result';
 import jwt from '../utils/jwt-utils';
-import { sameOrigin } from '../security/session';
+import { activeOwner, sameOrigin } from '../security/session';
 import { boundedBody, jsonBytes, parseJson, proxyJson, syncRequest } from '../service/sync-gateway';
 import { fail } from '../../../shared/unified-mail/index.mjs';
 
@@ -31,8 +31,7 @@ async function requireActiveSession(c, ownerId, sessionHash) {
   if (!Array.isArray(info?.tokens) || !info.tokens.length) fail('UNAUTHORIZED');
   const hashes = await Promise.all(info.tokens.map(sha256));
   if (!hashes.includes(sessionHash)) fail('UNAUTHORIZED');
-  const user = await c.env.db.prepare('SELECT 1 FROM user WHERE user_id=? AND is_del=0 AND status=0').bind(ownerId).first();
-  if (!user) fail('UNAUTHORIZED');
+  if (!(await activeOwner(c, ownerId))) fail('UNAUTHORIZED');
 }
 
 async function postSync(c, path, ownerId, body) {

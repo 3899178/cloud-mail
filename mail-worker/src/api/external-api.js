@@ -1,4 +1,5 @@
 import app from '../hono/hono';
+import { activeOwner } from '../security/session';
 import { fail } from '../../../shared/unified-mail/index.mjs';
 import { proxyJson, syncRequest, jsonBytes, parseJson, boundedBody } from '../service/sync-gateway';
 const base = '/external/accounts';
@@ -20,7 +21,7 @@ for (const [name, provider] of [['google', 'gmail'], ['microsoft', 'outlook']]) 
     })
   });
   const identity = parseJson(await boundedBody(resolved));
-  if (identity.provider !== provider) fail('UNAUTHORIZED');
+  if (identity.provider !== provider || !(await activeOwner(c, identity.ownerId))) fail('UNAUTHORIZED');
   const response = await syncRequest(c, {
     path: '/v1/oauth/complete',
     method: 'POST',
