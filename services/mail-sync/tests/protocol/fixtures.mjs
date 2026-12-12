@@ -70,7 +70,8 @@ export async function imapFixture(t) {
             if (/ENVELOPE/i.test(line)) state.metadataRows++;
             const flags = m.unread ? '' : '\\Seen';
             const parts = [`UID ${m.uid}`, `FLAGS (${flags})`, `INTERNALDATE "${m.internalDate || '27-Oct-2026 12:00:00 +0000'}"`, `RFC822.SIZE ${m.raw.length}`, `ENVELOPE (NIL ${quote(m.subject)} ((NIL NIL "sender" "example.test")) NIL NIL NIL NIL NIL NIL ${quote(`<${m.key}@example.test>`)})`];
-            if (!/ENVELOPE/i.test(line)) parts.splice(2);
+            if (!envelope) parts.splice(2);
+            else if (state.omitInventorySize) parts.splice(3, 1);
             if (state.gmail && /X-GM-MSGID/i.test(line)) parts.push(`X-GM-MSGID ${m.emailId || m.uid}`);
             if (state.gmail && /X-GM-LABELS/i.test(line)) {
               // Gmail omits the selected mailbox's own label from FETCH.
@@ -79,7 +80,15 @@ export async function imapFixture(t) {
             }
             const partial = line.match(/BODY\.PEEK\[\](?:<(\d+)\.(\d+)>)?/i);
             if (partial) {
-              const start = Number(partial[1] || 0); const chunk = m.raw.subarray(start, start + Number(partial[2] || m.raw.length));
+              const start = Number(partial[1] || 0); let chunk = m.raw.subarray(start, start + Number(partial[2] || m.raw.length));
+              if (/RFC822\.SIZE/i.test(line) && !envelope && !state.omitDownloadSize) parts.push(`RFC822.SIZE ${m.raw.length}`);
+              if (state.interrupt && start >= 65536) {
+                const mode = state.interrupt;
+                state.interrupt = null;
+                state.interruptedAt = start;
+                if (mode === 'disconnect') { socket.destroy(); return; }
+                if (mode === 'short' || mode === 'short-no-size') chunk = chunk.subarray(0, 1024);
+              }
               socket.write(`* ${index + 1} FETCH (${parts.join(' ')} BODY[]<${start}> {${chunk.length}}\r\n`); socket.write(chunk); socket.write(')\r\n');
             } else { const response = `* ${index + 1} FETCH (${parts.join(' ')})\r\n`; if (/ENVELOPE/i.test(line)) state.metadataEgressBytes += Buffer.byteLength(response); socket.write(response); }
           }

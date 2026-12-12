@@ -3,6 +3,7 @@ import { hasCapability } from 'imapflow/lib/tools.js';
 import { createTransport } from 'nodemailer';
 import { createHash } from 'node:crypto';
 import { connect } from 'node:net';
+import { Readable } from 'node:stream';
 import { fail } from '../../../../shared/unified-mail/index.mjs';
 import { resolvePublicEndpoint } from './network.mjs';
 
@@ -45,7 +46,7 @@ export async function createImapSession({ account, config, auth, signal, endpoin
     const receivedAt = new Date(m.internalDate).getTime();
     if (!Number.isSafeInteger(receivedAt) || receivedAt < 0) fail('SYNC_FAILED');
     const messageId = m.envelope?.messageId || '';
-    return { id: String(m.uid), receivedAt, unread: !m.flags?.has('\\Seen'), stableId: m.emailId, messageId, fingerprint: createHash('sha256').update(JSON.stringify([messageId, receivedAt, ...(messageId ? [] : [m.size, m.envelope?.from, m.envelope?.subject])])).digest('hex') };
+    return { id: String(m.uid), receivedAt, rawSize: m.size, unread: !m.flags?.has('\\Seen'), stableId: m.emailId, messageId, fingerprint: createHash('sha256').update(JSON.stringify([messageId, receivedAt, ...(messageId ? [] : [m.size, m.envelope?.from, m.envelope?.subject])])).digest('hex') };
   };
   // Some servers omit UIDNEXT even from STATUS. FETCH then populates a local
   // estimate; do not mistake that estimate for a server-reported change.
@@ -174,8 +175,20 @@ export async function createImapSession({ account, config, auth, signal, endpoin
         if (message.uidValidity !== undefined && String(client.mailbox.uidValidity) !== message.uidValidity) fail('RESYNC_REQUIRED');
         const result = await client.download(message.id, undefined, { uid: true, chunkSize: 65536 });
         if (!result.content) fail('NOT_FOUND');
-        result.content.once('end', () => lock.release()); result.content.once('close', () => lock.release()); result.content.once('error', () => lock.release());
-        return result.content;
+        // A short IMAP partial can look like a normal EOF to the MIME parser.
+        // Verify the complete raw message before admitting any staged content.
+        const expected = message.rawSize || result.meta?.expectedSize;
+        const content = result.content;
+        const verified = Readable.from((async function* () {
+          let received = 0;
+          for await (const chunk of content) {
+            received += chunk.length;
+            yield chunk;
+          }
+          if (Number.isSafeInteger(expected) && expected > 0 && received !== expected) fail('SYNC_FAILED');
+        })(), { objectMode: false });
+        verified.once('close', () => { content.destroy(); lock.release(); });
+        return verified;
       } catch (e) { lock.release(); throw e; }
     },
     flags: (location, unread) => locate(location, async () => {
