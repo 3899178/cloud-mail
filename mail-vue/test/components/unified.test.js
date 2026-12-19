@@ -427,7 +427,7 @@ describe('external binding', () => {
     api.request.mockImplementation(async path=>path.endsWith('/oauth/start')?{authorizationUrl:'https://evil.test/steal'}:{account:gmail})
     await w.get('form').trigger('submit');await flushPromises()
     expect(api.request.mock.calls.some(([path])=>path.endsWith('/credentials'))).toBe(false)
-    expect(w.get('[role="alert"]').text()).toBe('INVALID_AUTHORIZATION_URL')
+    expect(w.get('[role="alert"]').text()).toBe('授权地址未通过校验，已阻止跳转。（INVALID_AUTHORIZATION_URL）')
     expect(api.request.mock.calls.some(([path])=>path.endsWith('/connect'))).toBe(false)
     expect(w.get('.bound-account').text()).toContain('等待验证')
   })
@@ -841,6 +841,81 @@ describe('returning to a hidden mail tab', () => {
 })
 
 describe('desktop account diagnostics',()=>{
+  const observedAt=1800000000000
+  const delayed={...account,status:'active',errorCode:null,health:{lastSuccessAt:observedAt-42*60000,phase:'complete'}}
+  it('does not compare a device clock to a legacy service with no observation time',async()=>{
+    api.request.mockResolvedValue({accounts:[delayed]})
+    const w=render(Binding);await flushPromises()
+    expect(w.get('.health-tools').text()).toContain('需要处理 0')
+    expect(w.get('.summary').text()).not.toContain('同步延迟')
+    expect(w.get('.summary').text()).not.toContain('天前')
+    expect(useUnifiedStore().accountsObservedAt).toBeNull()
+  })
+  it('distinguishes an incomplete search from no results, and an exact unread count from a partial page',async()=>{
+    api.request.mockResolvedValue(page([]))
+    const w=render(Unified);await flushPromises()
+    const s=useUnifiedStore()
+    s.accounts=[delayed];s.accountsObservedAt=observedAt;await flushPromises()
+    expect(w.get('.message-list').text()).toContain('部分账号')
+    expect(w.text()).not.toContain('暂无邮件')
+    s.accounts=[];s.items=[message('new'),{...message('read'),unread:false}]
+    await flushPromises()
+    expect(w.get('.unified-toolbar').text()).not.toContain('未读 1')
+    expect(w.get('.message-row').text()).toContain('状态待刷新')
+    s.accounts=[{...delayed,health:{lastSuccessAt:observedAt}}]
+    s.nextCursor='more';await flushPromises()
+    expect(w.get('.unified-toolbar').text()).toContain('已加载 2 封')
+    expect(w.get('.unified-toolbar').text()).not.toContain('未读 1')
+    s.nextCursor=null;await flushPromises()
+    expect(w.get('.unified-toolbar').text()).toContain('未读 1')
+    s.accountsError='SYNC_UNAVAILABLE';await flushPromises()
+    expect(w.get('.unified-toolbar').text()).not.toContain('未读 1')
+    expect(w.get('.message-row time').attributes('title')).toBeTruthy()
+    expect(w.get('.message-row strong').attributes('title')).toBe('sender@test')
+  })
+  it('surfaces stale success and prolonged connections using server time, without guessing failed authorization',async()=>{
+    const accounts=[delayed,{...delayed,id:'2',status:'connecting',health:{lastAttemptAt:observedAt-610000}},
+      {...delayed,id:'3',status:'connecting',health:{lastAttemptAt:observedAt-1000}},
+      {...delayed,id:'4',health:{lastSuccessAt:observedAt-599999}},
+      {...delayed,id:'5',health:undefined}]
+    api.request.mockResolvedValue({accounts,observedAt})
+    const w=render(Binding);await flushPromises()
+    await w.get('.health-tools button:last-child').trigger('click')
+    expect(w.findAll('.summary')).toHaveLength(2)
+    expect(w.findAll('.summary')[0].text()).toContain('同步延迟')
+    expect(w.findAll('.summary')[1].text()).toContain('检查用时较长')
+    await w.findAll('.summary')[0].trigger('click')
+    expect(w.get('.diagnosis p').text()).toContain('原邮箱')
+    expect(w.get('.diagnosis p').text()).not.toContain('授权失效')
+    api.request.mockResolvedValue({accounts:[{...delayed,health:{lastSuccessAt:observedAt}}],observedAt})
+    await useUnifiedStore().loadAccounts()
+    expect(w.get('.summary').text()).toContain('已同步')
+    expect(w.get('.health-tools').text()).toContain('需要处理 0')
+  })
+  it('uses the same server observation in the sidebar, inbox banner and message status',async()=>{
+    api.request.mockResolvedValue({accounts:[delayed],observedAt})
+    const sidebar=render(Sidebar);await flushPromises()
+    expect(sidebar.get('.external-account').text()).toContain('同步延迟')
+    expect(sidebar.get('.filter').text()).toContain('需处理 1')
+    api.request.mockResolvedValue(page([message('delayed')]))
+    const inbox=render(Unified);await flushPromises()
+    const store=useUnifiedStore();store.accounts=[delayed];store.accountsObservedAt=observedAt;await flushPromises()
+    expect(inbox.get('.attention-banner').text()).toContain('1 个账号')
+    expect(inbox.get('.message-row').text()).toContain('同步延迟')
+  })
+  it('gives safe guidance on binding failure and does not echo unknown response data',async()=>{
+    api.request.mockResolvedValue({accounts:[account]})
+    const w=render(Binding);await flushPromises()
+    await w.get('[data-reauth="1"]').trigger('click')
+    for(const [code,expected] of [['PROVIDER_TIMEOUT','响应超时'],['untrusted-private-detail','未确认']]){
+      api.request.mockRejectedValueOnce({response:{data:{error:{code}}}})
+      await w.get('input[type="password"]').setValue('private')
+      await w.get('form').trigger('submit');await flushPromises()
+      expect(w.get('[role="alert"]').text()).toContain(expected)
+      expect(w.text()).not.toContain('untrusted-private-detail')
+      expect(w.get('input[type="password"]').element.value).toBe('')
+    }
+  })
   it('filters 50 same-provider accounts, exposes incomplete ingestion and drops stale guidance offline',async()=>{
     const accounts=Array.from({length:50},(_,i)=>({...account,id:String(i),address:'user'+i+'@test',status:'active',errorCode:null}))
     accounts[49].health={lastSuccessAt:1000,pendingMessageCount:1,phase:'partial'}

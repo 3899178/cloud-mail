@@ -26,7 +26,7 @@
         <p v-if="!filtered.length && store.accounts.length">没有符合条件的账号</p>
         <button v-for="account in filtered" :style="{'--identity':accountColor(account.id)}" :key="account.id" class="external-account" :class="{selected:route.name==='unified' && store.selection.source==='external' && store.selection.accountId===account.id}" @click="choose('external',account.id)">
           <span class="address">{{account.address}}</span>
-          <small :class="{warning:!store.accountsError && needsAttention(account)}">{{account.provider}} · {{store.accountsError?'状态待刷新':(needsAttention(account)?'⚠ ':'')+accountStatus(account)}}</small>
+          <small :class="{warning:!store.accountsError && needsAttention(account,store.accountsObservedAt)}">{{account.provider}} · {{store.accountsError?'状态待刷新':(needsAttention(account,store.accountsObservedAt)?'⚠ ':'')+accountStatus(account,store.accountsObservedAt)}}</small>
         </button>
       </section>
     </section>
@@ -46,9 +46,9 @@ import {hasPerm} from '@/perm/perm.js'
 import {accountStatus,needsAttention,accountColor} from '@/components/unified-mail/status.js'
 const store=useUnifiedStore(),user=useUserStore(),ui=useUiStore(),router=useRouter(),route=useRoute()
 const expanded=ref(false), query=ref(''), issuesOnly=ref(false)
-const issues=computed(()=>store.accounts.filter(needsAttention).length)
+const issues=computed(()=>store.accounts.filter(a=>needsAttention(a,store.accountsObservedAt)).length)
 const filtered=computed(()=>store.accounts.filter(a=>
-  (!issuesOnly.value || store.accountsError || needsAttention(a)) &&
+  (!issuesOnly.value || store.accountsError || needsAttention(a,store.accountsObservedAt)) &&
   (a.address+' '+a.provider).toLowerCase().includes(query.value.trim().toLowerCase())))
 watch(()=>user.user.email,()=>{query.value='';issuesOnly.value=false;expanded.value=false})
 function choose(source,id=null){

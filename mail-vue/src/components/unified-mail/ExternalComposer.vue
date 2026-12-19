@@ -3,7 +3,7 @@
     <header><h2>{{kind==='reply'?'回复':kind==='forward'?'转发':'写信'}} · 外部邮箱</h2><button @click="close">关闭 ×</button></header>
     <p class="hint">外部草稿仅保留在本次打开的页面内存中。发送状态不确定时请检查源邮箱，不会自动重发。</p>
     <form @submit.prevent="send">
-      <label>发件邮箱<select v-model="form.accountId" required :disabled="locked || !!sourceMessage || uploads.length>0" @change="error=''"><option disabled value="">请选择发件邮箱</option><option v-for="account in store.accounts" :key="account.id" :value="account.id">{{account.address}} · {{accountStatus(account)}}</option></select></label>
+      <label>发件邮箱<select v-model="form.accountId" required :disabled="locked || !!sourceMessage || uploads.length>0" @change="error=''"><option disabled value="">请选择发件邮箱</option><option v-for="account in store.accounts" :key="account.id" :value="account.id">{{account.address}} · {{store.accountsError?'状态待刷新':accountStatus(account,store.accountsObservedAt)}}</option></select></label>
       <p class="hint" v-if="uploads.length">附件已绑定当前发件邮箱。如需切换，请先移除附件。</p>
       <p class="hint" v-if="kind==='reply'">{{replyHint}}</p>
       <label>收件人<input v-model="form.to" required placeholder="多个地址以逗号分隔" :disabled="locked" /></label>

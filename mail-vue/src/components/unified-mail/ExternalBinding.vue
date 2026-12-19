@@ -2,7 +2,7 @@
   <section class="external-binding">
     <div class="section-heading"><h2>外部邮箱</h2><button v-if="route.query.health==='attention'" @click="router.push('/unified')">← 返回邮件</button><button :disabled="busy || !!store.accountsError" @click="begin()">＋ 绑定邮箱</button><button :disabled="store.accountsLoading" @click="store.loadAccounts()">刷新状态</button></div>
     <p class="hint">绑定后仅同步新到达的正常邮件（含归档及规则分流）。服务商实际授权、连接和同步成功后才显示“已同步”。</p>
-    <p v-if="store.accountsError" role="alert">暂时无法更新账号状态。{{store.accountsObservedAt?'上次读取于 '+absolute(store.accountsObservedAt):'暂无历史记录'}}。本地邮箱仍可使用。</p>
+    <p v-if="store.accountsError" role="alert">暂时无法更新账号状态。{{store.accountsReceivedAt?'上次读取于 '+absolute(store.accountsReceivedAt):'暂无历史记录'}}。本地邮箱仍可使用。</p>
     <p v-if="!store.accounts.length && !store.accountsError && !store.accountsLoading">尚未绑定外部邮箱。</p>
 
     <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
@@ -43,12 +43,12 @@
       <article v-for="account in rows" :key="account.id" class="bound-account" :style="{'--identity':accountColor(account.id)}">
         <button class="summary" :aria-expanded="selected===account.id" @click="selected=selected===account.id?null:account.id;removing=null">
           <strong>{{account.address}} <small>{{account.provider}}</small></strong>
-          <span :class="{attention:!store.accountsError && needsAttention(account)}">{{store.accountsError?'状态待刷新':(needsAttention(account)?'⚠ ':'')+accountStatus(account)}}</span>
+          <span :class="{attention:!store.accountsError && needsAttention(account,store.accountsObservedAt)}">{{store.accountsError?'状态待刷新':(needsAttention(account,store.accountsObservedAt)?'⚠ ':'')+accountStatus(account,store.accountsObservedAt)}}</span>
           <span :title="absolute(account.health?.lastSuccessAt)">完整同步 · {{lastSuccess(account,store.accountsObservedAt)}}</span>
           <span>{{selected===account.id?'收起 ↑':'诊断 ↓'}}</span>
         </button>
         <div v-show="selected===account.id" :aria-hidden="selected!==account.id" class="diagnosis">
-          <p>{{store.accountsError?'当前仅显示上次快照，请刷新状态后再操作。':diagnosis(account)}}</p>
+          <p>{{store.accountsError?'当前仅显示上次快照，请刷新状态后再操作。':diagnosis(account,store.accountsObservedAt)}}</p>
           <p v-if="account.health?.pendingMessageCount">有 {{account.health.pendingMessageCount}} 封邮件超出收录限制，仍保留在源邮箱。</p>
           <p>上次完整同步 {{absolute(account.health?.lastSuccessAt)}} · 上次尝试 {{absolute(account.health?.lastAttemptAt)}}</p>
           <p v-if="account.health?.nextRetryAt">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}</p>
@@ -60,7 +60,7 @@
             <button :disabled="locked(account)" @click="removing=account.id">解绑</button>
             <span v-if="removing===account.id">保留源邮箱邮件，删除本站副本及凭据。<button :disabled="locked(account)" @click="act(account,'delete')">确认解绑</button><button @click="removing=null">取消</button></span>
           </div>
-          <p v-if="results.get(account.id)" role="status">{{results.get(account.id)}}</p>
+          <p v-if="!store.accountsError && results.get(account.id)" role="status">最近操作 · {{results.get(account.id)}}</p>
         </div>
       </article>
     </div>
@@ -73,7 +73,7 @@ import { useUnifiedStore } from '@/store/unified.js'
 import { useUserStore } from '@/store/user.js'
 import { session } from '@/auth/session.js'
 import { request } from '@/request/unified.js'
-import { accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale } from './status.js'
+import { bindingError, accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale } from './status.js'
 const store=useUnifiedStore()
 const owner=useUserStore()
 const opened=ref(false), editing=ref(null), challenge=ref(null), busy=ref(false), error=ref(''), notice=ref(''), removing=ref(null)
@@ -82,9 +82,9 @@ const query=ref(''), onlyIssues=ref(route.query.health==='attention'), selected=
 const working=reactive(new Set()), results=reactive(new Map())
 const locked=a=>!!store.accountsError || working.has(a.id) || editing.value?.id===a.id
 const absolute=at=>at?new Date(at).toLocaleString('zh-CN',{timeZoneName:'short'}):'暂无记录'
-const issues=computed(()=>store.accounts.filter(needsAttention).length)
+const issues=computed(()=>store.accounts.filter(a=>needsAttention(a,store.accountsObservedAt)).length)
 const rows=computed(()=>store.accounts.filter(a=>
-  (!onlyIssues.value || store.accountsError || needsAttention(a) || selected.value===a.id) &&
+  (!onlyIssues.value || store.accountsError || needsAttention(a,store.accountsObservedAt) || selected.value===a.id) &&
   (a.address+' '+a.provider).toLowerCase().includes(query.value.trim().toLowerCase())))
 watch(()=>route.query.health,value=>{onlyIssues.value=value==='attention';query.value=''})
 watch(onlyIssues,()=>{selected.value=null;removing.value=null})
@@ -121,6 +121,9 @@ function credentials(){
   }
   return result
 }
+function actionResult(account){
+  return accountStatus(account)+(account.errorCode?' · '+diagnosis(account):'')
+}
 async function submit(){
   if(busy.value)return
   if(challenge.value?.step==='totp' && !/^[0-9]{6,8}$/.test(form.code)){
@@ -152,9 +155,9 @@ async function submit(){
     }
     form.password='';form.mailboxPassword='';form.code=''
     const data=await request(`/external/accounts/${encodeURIComponent(account.id)}/connect`,{method:'POST',signal:lease.signal});check()
-    notice.value=`${accountStatus(data.account)}${data.account.errorCode?' · '+data.account.errorCode:''}`
+    notice.value=actionResult(data.account)
     close();await store.loadAccounts()
-  }catch(e){if(current()&&!stale(e)){error.value=safeCode(e);clearSecrets()}}
+  }catch(e){if(current()&&!stale(e)){error.value=bindingError(safeCode(e));clearSecrets()}}
   finally{if(current())busy.value=false}
 }
 async function act(account,action){
@@ -173,11 +176,11 @@ async function act(account,action){
       results.delete(id)
       notice.value=account.address+' 已解绑'
       if(store.selection.source==='external'&&store.selection.accountId===id)store.select('all')
-    }else results.set(id,accountStatus(data.account))
+    }else results.set(id,actionResult(data.account))
     if(removing.value===id)removing.value=null
     await store.loadAccounts()
   }catch(e){
-    if(current()&&!stale(e))results.set(id,'操作未确认，请刷新核对。'+safeCode(e))
+    if(current()&&!stale(e))results.set(id,bindingError(safeCode(e)))
   }finally{if(current())working.delete(id)}
 }
 onMounted(()=>{if(!store.accountsLoading)store.loadAccounts()})
