@@ -10,13 +10,13 @@ const location = c => JSON.stringify([c.folder, c.uidValidity, c.remoteId]);
 const digest = value => createHash('sha256').update(value).digest('hex');
 export function createSyncEngine({ store, registry, limits = createWorkLimits(), lifecycle = createAccountLifecycle({ store }) }) {
   const running = new Map(); const controllers = new Map();
-  async function synchronize({ ownerId, accountId, signal, lease, scheduled }) {
+  async function synchronize({ ownerId, accountId, signal, lease, scheduled, retryOversized = false }) {
     const account = store.accounts.get(ownerId, accountId);
     if (account.status === 'paused') return account;
     // The reconnect queue can outlive a login. Preserve explicit binding and
     // reauthorization checks while refusing stale background work.
     if (scheduled && !['active', 'connecting', 'error'].includes(account.status)) return account;
-    store.accounts.setStatus(ownerId, accountId, 'connecting');
+    store.accounts.beginSync(ownerId, accountId);
     let session;
     try {
       signal?.throwIfAborted();
@@ -109,18 +109,34 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
         })),
       });
       const hydrated = new Set();
+      const skipped = store.sources.oversized(ownerId, accountId);
+      const oversized = new Map();
       for (const c of current.filter(c => c.admitted)) {
         signal?.throwIfAborted();
         const ref = encodeSourceRef({ source: 'external', accountId, id: c.sourceId });
         let ready = false;
         try { ready = completedIds.has(c.sourceId) && store.sources.ready(ownerId, ref); } catch (e) { if (e.code !== 'NOT_FOUND') throw e; }
         if (ready || hydrated.has(ref)) continue;
+        if (oversized.has(c.sourceId)) continue;
+        if (!retryOversized && skipped.has(c.sourceId) && skipped.get(c.sourceId) === c.fingerprint) {
+          oversized.set(c.sourceId, c.fingerprint);
+          continue;
+        }
         // Keep download and MIME parsing serialized. Once staged, the files
         // belong to this account and can be persisted outside the parser slot.
         const parsed = await limits.parse(async () => {
           lease.check();
-          return parseMime(await session.fetch(c.folder, { ...c.metadata, uidValidity: c.uidValidity }), { signal, stage: chunks => store.attachments.stage(ownerId, accountId, chunks) });
+          const stream = await session.fetch(c.folder, { ...c.metadata, uidValidity: c.uidValidity });
+          try {
+            return await parseMime(stream, { signal, stage: chunks => store.attachments.stage(ownerId, accountId, chunks) });
+          } catch (error) {
+            lease.check();
+            if (error.code !== 'PAYLOAD_TOO_LARGE') throw error;
+            oversized.set(c.sourceId, c.fingerprint);
+            return null;
+          }
         }, lease.signal);
+        if (!parsed) continue;
         try {
           lease.check();
           // Identity is durable BEFORE content: failed-sweep moves/deletes remain reconcilable.
@@ -140,15 +156,15 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
       const finalFolders = (await session.folders()).filter(f => normal.has(f.kind)).map(f => f.id).sort();
       if (JSON.stringify(finalFolders) !== JSON.stringify(folders.map(f => f.id).sort())) fail('SYNC_FAILED');
       lease.check();
-      commit();
+      commit(oversized);
       for (const pending of store.sources.pendingSweeps(ownerId, accountId)) store.sources.prune(ownerId, accountId, pending);
       if (store.accounts.get(ownerId, accountId).status === 'paused') return store.accounts.get(ownerId, accountId);
-      return store.accounts.setStatus(ownerId, accountId, 'active');
+      return store.accounts.finishSync(ownerId, accountId, oversized.size ? 'partial' : 'active');
     } catch (error) {
       const code = providerCode(error);
       const latest = store.accounts.get(ownerId, accountId); if (latest.status === 'paused') return latest;
       if (!lease.current()) return latest;
-      return store.accounts.setStatus(ownerId, accountId, code === 'AUTH_REQUIRED' ? 'needs-auth' : ['STORAGE_FULL', 'RESYNC_REQUIRED', 'CAPACITY_EXCEEDED'].includes(code) ? 'paused' : 'error', code);
+      return store.accounts.finishSync(ownerId, accountId, code === 'AUTH_REQUIRED' ? 'needs-auth' : ['STORAGE_FULL', 'RESYNC_REQUIRED', 'CAPACITY_EXCEEDED'].includes(code) ? 'paused' : 'error', code);
     } finally { await session?.close().catch(() => {}); }
   }
   return {

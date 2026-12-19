@@ -10,7 +10,7 @@ const routes = [
     {
         path: '/',
         name: 'layout',
-        redirect: '/inbox',
+        redirect: '/unified',
         component: () => import('@/layout/index.vue'),
         children: [
             {
@@ -124,7 +124,7 @@ router.beforeEach((to, from, next) => {
     }
 
     if (token && to.path.startsWith('/login')) {
-        return next('/inbox')
+        return next('/unified')
     }
 
     next()

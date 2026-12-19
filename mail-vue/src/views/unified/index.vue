@@ -8,30 +8,34 @@
       <small v-if="store.search.text" role="status">正在搜索：{{store.search.text}}</small>
     </form>
     <p v-if="store.incomplete" class="status-banner" role="status">邮件列表不完整：部分邮箱暂不可用，已显示可读取的邮件；恢复后将刷新列表。<button @click="refresh">重新读取</button></p>
+    <p v-if="attentionCount && !store.incomplete && !store.error && !store.accountsError" class="status-banner attention-banner" role="status">
+      ⚠ {{attentionCount}} 个账号需要处理，部分邮件可能尚未收录。<button @click="router.push('/settings?health=attention#external-mailboxes')">查看原因</button>
+    </p>
     <p v-if="store.error" class="status-banner" role="alert">{{store.error==='LOCAL_INDEX_NOT_READY'?'本地邮件索引正在初始化，请稍候。':`读取失败：${store.error}`}}<button @click="refresh">重试</button><button @click="router.push('/inbox')">打开原收件箱</button></p>
-    <p v-if="store.loading" class="status-banner" role="status">正在读取邮件…</p>
+    <p v-if="store.loading && !store.items.length" class="status-banner" role="status">正在读取邮件…</p>
+    <p v-if="store.detailError && !store.detail" class="status-banner" role="alert">正文读取失败，请重新选择邮件。{{store.detailError}}</p>
     <div class="unified-columns">
       <section class="message-list" aria-label="统一邮件列表">
-        <p v-if="!store.loading && !store.error && !store.items.length" class="empty">{{store.search.text?'未找到匹配邮件':'暂无邮件'}}</p>
-        <button v-for="message in store.items" :key="message.ref" :data-message-ref="message.ref" class="message-row" :class="{unread:message.unread,selected:store.detail?.ref===message.ref}" @click="store.open(message.ref)">
+        <p v-if="!store.loading && !store.error && !store.incomplete && !attentionCount && !store.accountsError && !store.items.length" class="empty">{{store.search.text?'未找到匹配邮件':'暂无邮件'}}</p>
+        <button v-for="message in store.items" :key="message.ref" :data-message-ref="message.ref" class="message-row" :class="{unread:message.unread,selected:store.detail?.ref===message.ref}" @click="openMessage($event,message.ref)">
           <span class="row-top"><strong>{{message.from || '未知发件人'}}</strong><time>{{date(message.receivedAt)}}</time></span>
-          <span>{{message.subject || '（无主题）'}}</span>
-          <small>{{message.source==='cloud-mail'?'Cloud Mail':sourceAccount(message)?.provider || '外部'}} · {{sourceAccount(message)?.address || (message.source==='cloud-mail'?'本地邮箱':'外部邮箱')}} · {{folderName(message.folder)}}</small>
-          <small v-if="message.source==='external' && sourceAccount(message)">{{accountStatus(sourceAccount(message))}} {{sourceAccount(message).errorCode}}</small>
+          <span class="subject">{{message.subject || '（无主题）'}}</span>
+          <small :style="{borderLeft:'3px solid '+accountColor(message.accountId),paddingLeft:'6px'}">{{message.source==='cloud-mail'?'Cloud Mail':sourceAccount(message)?.provider || '外部'}} · {{sourceAccount(message)?.address || (message.source==='cloud-mail'?'本地邮箱':'外部邮箱')}} · {{folderName(message.folder)}}</small>
+          <small v-if="message.source==='external' && sourceAccount(message)">{{store.accountsError?'状态待刷新':accountStatus(sourceAccount(message))}}</small>
         </button>
         <button v-if="store.nextCursor && !store.resetRequired" class="load-more" :disabled="store.loading" @click="store.load({append:true})">读取更多</button>
       </section>
       <section class="message-detail" aria-label="邮件正文">
-        <p v-if="store.detailError" role="alert">正文读取失败：{{store.detailError}}</p>
+        <p v-if="store.detailError && store.detail" role="alert">正文读取失败：{{store.detailError}}</p>
         <template v-if="store.detail">
-          <div class="detail-actions"><button @click="backToList">← 列表</button><button data-mark-read :disabled="operationBusy" @click="store.mutate('read',store.detail.ref,{unread:!store.detail.unread})">{{store.detail.unread?'标为已读':'标为未读'}}</button><button v-if="store.detail.source==='external' || hasPerm('email:delete')" data-trash :disabled="operationBusy" @click="confirmTrash=true">删除</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('reply')">回复</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('forward')">转发</button></div>
+          <div class="detail-actions"><button ref="backButton" @click="backToList">← 列表</button><button data-mark-read :disabled="operationBusy" @click="store.mutate('read',store.detail.ref,{unread:!store.detail.unread})">{{store.detail.unread?'标为已读':'标为未读'}}</button><button v-if="store.detail.source==='external' || hasPerm('email:delete')" data-trash :disabled="operationBusy" @click="confirmTrash=true">删除</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('reply')">回复</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('forward')">转发</button></div>
           <p v-if="confirmTrash" class="status-banner">{{store.detail.source==='external'?'将移入源邮箱垃圾箱。':'按原 Cloud Mail 规则删除此邮件。'}}<button data-confirm-trash @click="trash">确认删除</button><button @click="confirmTrash=false">取消</button></p>
           <p v-if="store.operation" role="status">{{operationStatus(store.operation)}} {{store.operation.errorCode}} <button v-if="store.operation.id && (operationBusy || store.operation.state==='uncertain')" data-check-operation @click="store.checkOperation()">查询操作结果</button></p>
           <p v-if="store.operationError || actionError" role="alert">{{store.operationError || actionError}}</p>
           <p v-if="importing" role="status">正在读取原附件 {{importProgress?.index||0}} / {{importProgress?.total||0}}：{{importProgress?.filename}} <button data-cancel-import @click="cancelImport(true)">取消转发 / 回复</button></p>
           <h2>{{store.detail.subject || '（无主题）'}}</h2><p class="sender">{{store.detail.from}}</p><p class="message-meta">{{store.detail.source==='cloud-mail'?'Cloud Mail':'外部邮箱'}} · {{sourceAccount(store.detail)?.address || '邮箱'}} · {{folderName(store.detail.folder)}} · {{date(store.detail.receivedAt)}}</p>
           <p v-if="store.detail.html" class="privacy-note">为保护隐私，已屏蔽远程图片、样式和活动内容。</p>
-          <SafeBody v-if="store.detail.html" :html="store.detail.html" /><pre v-else class="plain-body">{{store.detail.text}}</pre>
+          <SafeBody v-if="store.detail.html" :html="store.detail.html" /><pre v-else class="plain-body">{{store.detail.text || '（无正文）'}}</pre>
           <div v-if="store.detail.attachments?.length" class="attachments"><h3>原附件</h3><a v-for="attachment in store.detail.attachments" :key="attachment.id" :href="attachmentUrl(store.detail.ref,attachment.id)" download>{{attachment.filename}} · {{attachment.size}} bytes</a></div>
         </template>
         <p v-else-if="!store.detailError" class="empty">选择邮件查看正文</p>
@@ -41,7 +45,7 @@
 </template>
 <script setup>
 import {whenVisibleAfter} from '@/components/unified-mail/visible-delay.js'
-import {computed,onMounted,onBeforeUnmount,ref,watch} from 'vue'
+import {computed,nextTick,onMounted,onBeforeUnmount,ref,watch} from 'vue'
 import {useRouter} from 'vue-router'
 import {useUnifiedStore} from '@/store/unified.js'
 import {useUiStore} from '@/store/ui.js'
@@ -52,11 +56,13 @@ import {attachmentUrl} from '@/request/unified.js'
 import {hasPerm} from '@/perm/perm.js'
 import {openLocalComposer} from '@/utils/local-compose.js'
 import SafeBody from '@/components/unified-mail/SafeBody.vue'
-import {accountStatus,operationStatus,safeCode,stale} from '@/components/unified-mail/status.js'
+import {accountColor,needsAttention,accountStatus,operationStatus,safeCode,stale} from '@/components/unified-mail/status.js'
 const store=useUnifiedStore(),ui=useUiStore(),router=useRouter(),confirmTrash=ref(false),actionError=ref('')
 const searchText=ref(store.search.text),searchField=ref(store.search.field)
 watch(()=>store.search,value=>{searchText.value=value.text;searchField.value=value.field},{flush:'sync'})
 const localStore=useAccountStore(),owner=useUserStore()
+const attentionCount=computed(()=>store.accounts.filter(a=>needsAttention(a) &&
+  (store.selection.source==='all' || store.selection.source==='external' && store.selection.accountId===a.id)).length)
 const selectedAddress=computed(()=>store.selection.source==='external'?store.accounts.find(a=>a.id===store.selection.accountId)?.address:'')
 const operationBusy=computed(()=>['queued','running'].includes(store.operation?.state))
 const sourceAccount=message=>{
@@ -72,7 +78,19 @@ const importing=ref(false),importProgress=ref(null)
 let importController,importRevision=0
 function cancelImport(notice=false){importRevision++;importController?.abort();importing.value=false;importProgress.value=null;if(notice)actionError.value='已取消读取，未打开转发 / 回复窗口。'}
 const viewLease=session.lease()
-function backToList(){store.detailGeneration++;store.operationGeneration++;store.detail=null;store.operation=null;confirmTrash.value=false}
+const backButton=ref(null)
+let previousRow
+async function openMessage(event,ref){
+  previousRow=event.currentTarget
+  await store.open(ref)
+  await nextTick()
+  if(store.detail?.ref===ref && window.innerWidth<=1060)backButton.value?.focus()
+}
+function backToList(){
+  store.detailGeneration++;store.operationGeneration++
+  store.detail=null;store.operation=null;confirmTrash.value=false
+  nextTick(()=>previousRow?.focus())
+}
 function refresh(){indexAttempts=0;cancelRetry?.();store.load({refresh:true})}
 function submitSearch(){
   try{store.setSearch(searchText.value,searchField.value);searchText.value=store.search.text;indexAttempts=0;cancelRetry?.();store.load()}
@@ -111,6 +129,25 @@ onBeforeUnmount(()=>{alive=false;cancelImport();store.listGeneration++;store.det
 <style scoped>
 .unified-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--el-border-color);flex-shrink:0}.unified-search input{flex:1;min-width:160px}.unified-search input,.unified-search select{padding:8px;color:var(--el-text-color-primary);background:var(--el-bg-color);border:1px solid var(--el-border-color);border-radius:6px}.unified-search small{flex-basis:100%;overflow-wrap:anywhere;color:var(--el-text-color-secondary)}
 .unified-mailbox{display:flex;flex-direction:column;min-height:0;height:100%;min-width:0;overflow:hidden;color:var(--el-text-color-primary)}.unified-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--el-border-color);flex-shrink:0}.unified-toolbar h1{font-size:18px;margin:0 auto 0 0;overflow-wrap:anywhere}.unified-columns{display:grid;grid-template-columns:minmax(240px,38%) minmax(0,1fr);flex:1;min-height:0}.message-list,.message-detail{overflow-y:auto;min-width:0;min-height:0;overscroll-behavior:contain}.message-list{border-right:1px solid var(--el-border-color)}.message-row{width:100%;border:0;border-radius:0;border-bottom:1px solid var(--el-border-color);padding:14px 16px;text-align:left;display:grid;gap:8px;line-height:1.45;overflow-wrap:anywhere}.message-row.unread{box-shadow:inset 3px 0 var(--el-color-primary)}.message-row.selected{background:var(--el-color-primary-light-9)}.message-row small,.message-meta,.privacy-note{font-size:12px;color:var(--el-text-color-secondary)}.row-top{display:flex;gap:10px;justify-content:space-between;align-items:start}.row-top time{font-size:11px;flex-shrink:0;font-weight:normal}.row-top strong{font-weight:inherit}.unread .row-top strong{font-weight:700}.message-detail{padding:16px 22px}.message-detail h2{font-size:22px;overflow-wrap:anywhere}.sender{overflow-wrap:anywhere}.detail-actions{display:flex;gap:8px;flex-wrap:wrap}.plain-body{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere;line-height:1.6}.attachments{display:grid;gap:12px;margin-top:28px}.attachments a{color:var(--el-color-primary);overflow-wrap:anywhere}.empty{padding:20px;color:var(--el-text-color-secondary)}button{background:var(--el-bg-color);color:inherit;border:1px solid var(--el-border-color);border-radius:5px;padding:7px 10px;cursor:pointer}button:disabled{opacity:.5;cursor:default}.status-banner{margin:0;padding:10px 16px;background:var(--el-fill-color-light);font-size:13px;line-height:1.5}.status-banner button{margin-left:8px}.load-more{margin:15px}.message-row:hover{background:var(--el-fill-color-light)}[role=alert]{color:var(--el-color-danger)}
+.attention-banner{background:var(--el-color-warning-light-9);color:var(--el-text-color-primary);border-bottom:1px solid var(--el-color-warning-light-7)}
+.attention-banner button{background:transparent;border-color:var(--el-color-warning-light-5)}
+.unified-toolbar button:last-child,.unified-search button[type=submit]{background:var(--el-color-primary);color:white;border-color:var(--el-color-primary)}
+.message-detail h2{margin:24px 0 12px;line-height:1.4}
+.message-meta{margin:8px 0 18px;overflow-wrap:anywhere}
+.message-row{gap:5px;scroll-margin-block:8px}
+.message-row .subject{font-size:14px}
+.message-row.unread .subject{font-weight:600}
+.message-row .row-top strong{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.message-row small{color:var(--el-text-color-regular)}
+.message-row:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:-2px}
+@media(min-width:768px) and (max-width:1060px){
+  .unified-columns{display:block}
+  .message-list,.message-detail{height:100%;box-sizing:border-box}
+  .message-detail,.show-detail .message-list{display:none}
+  .show-detail .message-detail{display:block}
+  .message-row .row-top{flex-wrap:nowrap}
+  .message-row .row-top strong{flex:1}
+}
 @media(max-width:1000px){.unified-columns{grid-template-columns:minmax(220px,43%) minmax(0,1fr)}.row-top{flex-wrap:wrap}}
 @media(max-width:767px){.unified-toolbar{padding:10px}.unified-toolbar h1{font-size:16px;width:100%}.unified-columns{display:block;position:relative}.message-list,.message-detail{height:100%;width:100%}.message-detail{display:none;padding:12px}.show-detail .message-detail{display:block}.show-detail .message-list{display:none}.message-detail h2{font-size:18px}}
 </style>

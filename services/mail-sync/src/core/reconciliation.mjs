@@ -25,6 +25,11 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
       if (size.count >= 20000 || size.bytes + Buffer.byteLength(value) > 8 * 1024 * 1024) fail('CAPACITY_EXCEEDED');
       run('INSERT INTO hydration_journal VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,source_id) DO UPDATE SET value=excluded.value', who, accountId, c.sourceId, value);
     },
+    oversized(who, accountId) {
+      accountRow(who, accountId);
+      return new Map(all('SELECT source_id,fingerprint FROM oversized_messages WHERE owner_id=? AND account_id=?', who, accountId)
+        .map(row => [row.source_id, row.fingerprint]));
+    },
     ready(who, ref) {
       messageRow(who, ref);
       return Boolean(get('SELECT 1 FROM message_ready WHERE owner_id=? AND ref=?', who, ref));
@@ -59,11 +64,21 @@ export function createReconciliation({ run, all, get, transaction, accountRow, m
       // after all attachments and the final inventory checks have succeeded.
       const savedCheckpoints = checkpoints.map(c => ({ ...c }));
       let applied = false;
-      return () => {
+      return (oversized) => {
         if (applied) fail('INCOMPLETE_SWEEP');
         applied = true;
         const sweepId = randomUUID();
         transaction(() => {
+          if (oversized) {
+            const old = this.oversized(who, accountId);
+            for (const id of old.keys()) {
+              if (!oversized.has(id)) run('DELETE FROM oversized_messages WHERE owner_id=? AND account_id=? AND source_id=?', who, accountId, id);
+            }
+            for (const [id, fingerprint] of oversized) {
+              if (!present.has(id)) fail('INCOMPLETE_SWEEP');
+              if (old.get(id) !== fingerprint) run('INSERT OR REPLACE INTO oversized_messages VALUES(?,?,?,?)', who, accountId, id, fingerprint);
+            }
+          }
           const previous = new Map();
           for (const row of all('SELECT location,value FROM source_catalog WHERE owner_id=? AND account_id=?', who, accountId)) {
             previous.set(row.location, row.value);

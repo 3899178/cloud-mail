@@ -1,22 +1,12 @@
 <template>
   <section class="external-binding">
-    <div class="section-heading"><h2>外部邮箱</h2><button @click="begin()">＋ 绑定邮箱</button><button :disabled="store.accountsLoading" @click="store.loadAccounts()">刷新状态</button></div>
+    <div class="section-heading"><h2>外部邮箱</h2><button v-if="route.query.health==='attention'" @click="router.push('/unified')">← 返回邮件</button><button :disabled="busy || !!store.accountsError" @click="begin()">＋ 绑定邮箱</button><button :disabled="store.accountsLoading" @click="store.loadAccounts()">刷新状态</button></div>
     <p class="hint">绑定后仅同步新到达的正常邮件（含归档及规则分流）。服务商实际授权、连接和同步成功后才显示“已同步”。</p>
-    <p v-if="store.accountsError" role="alert">外部服务暂不可用：{{store.accountsError}}。本地邮箱仍可使用。</p>
+    <p v-if="store.accountsError" role="alert">暂时无法更新账号状态。{{store.accountsObservedAt?'上次读取于 '+absolute(store.accountsObservedAt):'暂无历史记录'}}。本地邮箱仍可使用。</p>
     <p v-if="!store.accounts.length && !store.accountsError && !store.accountsLoading">尚未绑定外部邮箱。</p>
-    <article v-for="account in store.accounts" :key="account.id" class="bound-account">
-      <strong>{{account.address}}</strong><span>{{account.provider}} · {{accountStatus(account)}}</span>
-      <span v-if="account.errorCode" role="status">{{account.errorCode}}</span>
-      <div class="actions">
-        <button :data-reauth="account.id" @click="begin(account)">重新授权 / 更新凭据</button>
-        <button :disabled="busy" @click="act(account,account.status==='paused'?'resume':'connect')">{{account.status==='paused'?'恢复并验证':'连接 / 重试同步'}}</button>
-        <button :disabled="busy || account.status==='paused'" @click="act(account,'pause')">暂停</button>
-        <button :disabled="busy" @click="removing=account.id">解绑</button>
-        <span v-if="removing===account.id">保留源邮箱邮件，删除本站副本及凭据。<button @click="act(account,'delete')">确认解绑</button><button @click="removing=null">取消</button></span>
-      </div>
-    </article>
+
     <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
-    <form v-if="opened" class="binding-form" @submit.prevent="submit" autocomplete="off">
+    <form ref="bindingForm" v-if="opened" class="binding-form" @submit.prevent="submit" autocomplete="off">
       <h3>{{editing?'更新授权':'绑定外部邮箱'}}</h3>
       <label>服务商<select v-model="form.provider" :disabled="busy || !!editing" @change="changeProvider"><option v-for="p in providers" :key="p[0]" :value="p[0]">{{p[1]}}</option></select></label>
       <label>邮箱地址<input v-model.trim="form.address" :disabled="busy || !!editing" type="email" required maxlength="320" /></label>
@@ -43,18 +33,61 @@
       </template>
       <div class="actions"><button type="submit" :disabled="busy">{{busy?'处理中…':challenge?'继续验证':form.authType==='oauth'?'保存并前往官方授权':'保存并验证连接'}}</button><button type="button" @click="close">关闭并清除输入</button></div>
     </form>
+    <div v-if="store.accounts.length" class="health-tools">
+      <input type="search" aria-label="筛选账号" v-model="query" placeholder="搜索邮箱或服务商" />
+      <button :aria-pressed="!onlyIssues" @click="onlyIssues=false;query=''">全部 {{store.accounts.length}}</button>
+      <button :aria-pressed="onlyIssues" :disabled="!!store.accountsError" @click="onlyIssues=true">需要处理 {{store.accountsError?'—':issues}}</button>
+    </div>
+    <p v-if="store.accounts.length && !rows.length">没有符合条件的账号</p>
+    <div class="health-list">
+      <article v-for="account in rows" :key="account.id" class="bound-account" :style="{'--identity':accountColor(account.id)}">
+        <button class="summary" :aria-expanded="selected===account.id" @click="selected=selected===account.id?null:account.id;removing=null">
+          <strong>{{account.address}} <small>{{account.provider}}</small></strong>
+          <span :class="{attention:!store.accountsError && needsAttention(account)}">{{store.accountsError?'状态待刷新':(needsAttention(account)?'⚠ ':'')+accountStatus(account)}}</span>
+          <span :title="absolute(account.health?.lastSuccessAt)">完整同步 · {{lastSuccess(account,store.accountsObservedAt)}}</span>
+          <span>{{selected===account.id?'收起 ↑':'诊断 ↓'}}</span>
+        </button>
+        <div v-show="selected===account.id" :aria-hidden="selected!==account.id" class="diagnosis">
+          <p>{{store.accountsError?'当前仅显示上次快照，请刷新状态后再操作。':diagnosis(account)}}</p>
+          <p v-if="account.health?.pendingMessageCount">有 {{account.health.pendingMessageCount}} 封邮件超出收录限制，仍保留在源邮箱。</p>
+          <p>上次完整同步 {{absolute(account.health?.lastSuccessAt)}} · 上次尝试 {{absolute(account.health?.lastAttemptAt)}}</p>
+          <p v-if="account.health?.nextRetryAt">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}</p>
+          <p v-if="account.health?.lastFailureAt">上次失败 {{absolute(account.health.lastFailureAt)}} · 连续失败 {{account.health.failureCount}} 次</p>
+          <div class="actions">
+            <button :disabled="locked(account)" :data-reauth="account.id" @click="begin(account)">重新授权 / 更新凭据</button>
+            <button :disabled="locked(account) || account.status==='needs-auth'" @click="act(account,account.status==='paused'?'resume':'connect')">{{account.status==='paused'?'恢复并验证':account.health?.pendingMessageCount?'重试收录超限邮件':'连接 / 重试同步'}}</button>
+            <button :disabled="locked(account) || account.status==='paused'" @click="act(account,'pause')">暂停</button>
+            <button :disabled="locked(account)" @click="removing=account.id">解绑</button>
+            <span v-if="removing===account.id">保留源邮箱邮件，删除本站副本及凭据。<button :disabled="locked(account)" @click="act(account,'delete')">确认解绑</button><button @click="removing=null">取消</button></span>
+          </div>
+          <p v-if="results.get(account.id)" role="status">{{results.get(account.id)}}</p>
+        </div>
+      </article>
+    </div>
   </section>
 </template>
 <script setup>
-import { reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, nextTick, reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useUnifiedStore } from '@/store/unified.js'
 import { useUserStore } from '@/store/user.js'
 import { session } from '@/auth/session.js'
 import { request } from '@/request/unified.js'
-import { accountStatus, safeCode, stale } from './status.js'
+import { accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale } from './status.js'
 const store=useUnifiedStore()
 const owner=useUserStore()
 const opened=ref(false), editing=ref(null), challenge=ref(null), busy=ref(false), error=ref(''), notice=ref(''), removing=ref(null)
+const route=useRoute(), router=useRouter()
+const query=ref(''), onlyIssues=ref(route.query.health==='attention'), selected=ref(null), bindingForm=ref(null)
+const working=reactive(new Set()), results=reactive(new Map())
+const locked=a=>!!store.accountsError || working.has(a.id) || editing.value?.id===a.id
+const absolute=at=>at?new Date(at).toLocaleString('zh-CN',{timeZoneName:'short'}):'暂无记录'
+const issues=computed(()=>store.accounts.filter(needsAttention).length)
+const rows=computed(()=>store.accounts.filter(a=>
+  (!onlyIssues.value || store.accountsError || needsAttention(a) || selected.value===a.id) &&
+  (a.address+' '+a.provider).toLowerCase().includes(query.value.trim().toLowerCase())))
+watch(()=>route.query.health,value=>{onlyIssues.value=value==='attention';query.value=''})
+watch(onlyIssues,()=>{selected.value=null;removing.value=null})
 const providers=[['gmail','Gmail'],['qq','QQ'],['outlook','Outlook'],['proton','Proton'],['icloud','iCloud'],['163','163'],['126','126'],['yeah','yeah'],['school','学校邮箱'],['imap','其他 IMAP']]
 const defaults=()=>({provider:'gmail',address:'',authType:'oauth',password:'',mailboxPassword:'',code:'',user:'',manual:false,imapHost:'',imapPort:993,smtpHost:'',smtpPort:465,smtpTLS:'implicit'})
 const form=reactive(defaults()); let generation=0, disposed=false
@@ -71,8 +104,13 @@ function changeProvider(){
   resetConnection()
 }
 function close(){generation++;opened.value=false;editing.value=null;challenge.value=null;Object.assign(form,defaults());busy.value=false}
-function begin(account){close();error.value='';notice.value='';opened.value=true;if(account){editing.value=account;form.provider=account.provider;form.address=account.address;changeProvider()}}
-watch(()=>owner.user.email,()=>{close();error.value='';notice.value='';removing.value=null},{flush:'sync'})
+function begin(account){
+  if(busy.value || (account && locked(account)))return
+  nextTick(()=>bindingForm.value?.scrollIntoView?.({block:'nearest'}))
+  close();error.value='';notice.value='';opened.value=true;if(account){editing.value=account;form.provider=account.provider;form.address=account.address;changeProvider()}}
+watch(()=>owner.user.email,()=>{
+  query.value='';onlyIssues.value=false;selected.value=null;working.clear();results.clear()
+  close();error.value='';notice.value='';removing.value=null},{flush:'sync'})
 function credentials(){
   if(form.authType==='oauth')return {authType:'oauth'}
   const result={authType:'password',password:form.password}
@@ -120,16 +158,43 @@ async function submit(){
   finally{if(current())busy.value=false}
 }
 async function act(account,action){
-  if(busy.value)return
-  const lease=session.lease(),run=generation;busy.value=true;error.value=''
-  try{const data=await request(`/external/accounts/${encodeURIComponent(account.id)}${action==='delete'?'':'/'+action}`,{method:action==='delete'?'DELETE':'POST',signal:lease.signal});lease.assertCurrent();if(run!==generation||disposed)return;notice.value=action==='delete'?'已解绑':accountStatus(data.account);removing.value=null;if(action==='delete'&&store.selection.source==='external'&&store.selection.accountId===account.id)store.select('all');await store.loadAccounts()}
-  catch(e){if(lease.current()&&run===generation&&!disposed&&!stale(e))error.value=safeCode(e)}
-  finally{if(lease.current()&&run===generation&&!disposed)busy.value=false}
+  if(locked(account))return
+  const lease=session.lease(), id=account.id, ownerEmail=owner.user.email
+  const current=()=>lease.current()&&!disposed&&owner.user.email===ownerEmail
+  working.add(id)
+  results.set(id,'处理中…')
+  try {
+    const data=await request('/external/accounts/'+encodeURIComponent(id)+(action==='delete'?'':'/'+action),{
+      method:action==='delete'?'DELETE':'POST',signal:lease.signal,
+      ...(action==='connect' && account.health?.pendingMessageCount ? {body:{retryOversized:true}} : {})
+    })
+    if(!current())return
+    if(action==='delete'){
+      results.delete(id)
+      notice.value=account.address+' 已解绑'
+      if(store.selection.source==='external'&&store.selection.accountId===id)store.select('all')
+    }else results.set(id,accountStatus(data.account))
+    if(removing.value===id)removing.value=null
+    await store.loadAccounts()
+  }catch(e){
+    if(current()&&!stale(e))results.set(id,'操作未确认，请刷新核对。'+safeCode(e))
+  }finally{if(current())working.delete(id)}
 }
-onMounted(()=>store.loadAccounts())
+onMounted(()=>{if(!store.accountsLoading)store.loadAccounts()})
 onBeforeUnmount(()=>{disposed=true;close()})
 defineExpose({begin})
 </script>
 <style scoped>
 .external-binding{min-width:0}.section-heading,.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.section-heading h2{font-size:18px;margin-right:4px}.bound-account{border:1px solid var(--el-border-color);padding:12px;border-radius:8px;display:grid;gap:8px;margin:10px 0;overflow-wrap:anywhere}.hint{font-size:13px;color:var(--el-text-color-secondary);line-height:1.6}.binding-form{display:grid;gap:14px;border:1px solid var(--el-border-color);border-radius:8px;padding:16px}.binding-form label{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.binding-form input:not([type=checkbox]),select{flex:1;min-width:100px;max-width:100%;padding:8px;background:var(--el-bg-color);color:var(--el-text-color-primary);border:1px solid var(--el-border-color);border-radius:5px}fieldset{display:grid;gap:10px;min-width:0}button{padding:7px 10px;cursor:pointer;background:var(--el-fill-color-light);color:var(--el-text-color-primary);border:1px solid var(--el-border-color);border-radius:5px}button:disabled{opacity:.5;cursor:wait}[role=alert]{color:var(--el-color-danger)}
+.health-tools{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+.health-tools input{min-width:140px;flex:1;padding:8px 12px;border:1px solid var(--el-border-color);border-radius:6px;color:inherit;background:var(--el-bg-color)}
+.health-tools button[aria-pressed=true]{color:var(--el-color-primary);background:var(--el-color-primary-light-9)}
+.health-list{max-height:58vh;overflow:auto}
+.bound-account{margin:0;padding:0;border:0;border-bottom:1px solid var(--el-border-color-lighter);border-radius:0;display:block}
+.summary{border:0;border-left:4px solid var(--identity);border-radius:0;display:grid;align-items:center;gap:10px;grid-template-columns:minmax(0,1fr) 9em 15em 5em;text-align:left;width:100%;background:transparent;padding:14px;font-size:13px}
+.summary small{color:var(--el-text-color-secondary)}
+.summary:hover,.summary[aria-expanded=true]{background:var(--el-fill-color-light)}
+.attention{color:var(--el-color-warning-dark-2);font-weight:600}
+.diagnosis{padding:8px 18px 16px;font-size:13px;background:var(--el-fill-color-lighter)}
+@media(max-width:1200px){.summary{grid-template-columns:minmax(0,1fr) 9em}}
 </style>

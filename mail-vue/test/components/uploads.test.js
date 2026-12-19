@@ -18,6 +18,7 @@ describe('streamed external attachments',()=>{
     const input=w.get('input[type="file"]');Object.defineProperty(input.element,'files',{value:[file],configurable:true})
     await input.trigger('change');await flushPromises()
     expect(w.text()).toContain('附件就绪')
+    expect(w.get('select').element.disabled).toBe(true)
     const metadata=api.request.mock.calls.find(([p])=>p==='/external/uploads')[1].body
     expect(metadata).toEqual({accountId:'account-1',filename:'letter.txt',contentType:'text/plain',size:3,sha256:'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'})
     expect(api.request.mock.calls.find(([p,o])=>p==='/external/uploads/staged-1'&&o.method==='PUT')[1].body).toBe(file)

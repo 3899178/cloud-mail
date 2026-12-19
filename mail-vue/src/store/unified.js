@@ -8,7 +8,7 @@ const terminal = operation => ['succeeded','failed'].includes(operation?.state)
 const newer = (a,b) => a.receivedAt>b.receivedAt || (a.receivedAt===b.receivedAt && a.ref>b.ref)
 export const useUnifiedStore = defineStore('unified', {
   // Never persisted: source refs, bodies, upload capabilities and credentials.
-  state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false,
+  state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false, accountsObservedAt:null,
     rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
     operation:null, operationError:'', listGeneration:0, detailGeneration:0, operationGeneration:0, accountGeneration:0 }),
   actions: {
@@ -34,6 +34,7 @@ export const useUnifiedStore = defineStore('unified', {
         const data=await request('/external/accounts',{signal:lease.signal})
         lease.assertCurrent(); if(generation!==this.accountGeneration)return
         if(!Array.isArray(data.accounts))throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
+        this.accountsObservedAt=Number.isSafeInteger(data.observedAt)?data.observedAt:Date.now()
         this.accounts=data.accounts; this.accountsError=''
       } catch(e) { if(lease.current() && generation===this.accountGeneration && !quiet(e)) this.accountsError=codeOf(e) }
       finally { if(lease.current() && generation===this.accountGeneration)this.accountsLoading=false }

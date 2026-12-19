@@ -1,6 +1,6 @@
-import { fail, signGatewayAssertion } from '../../../shared/unified-mail/index.mjs';
+import { fail, gatewayJsonLimit, signGatewayAssertion } from '../../../shared/unified-mail/index.mjs';
 const encoder = new TextEncoder();
-export async function boundedBody(request, maximum = 65536) {
+export async function boundedBody(request, maximum = gatewayJsonLimit) {
   if (!request.body) return new Uint8Array();
   const reader = request.body.getReader();
   let size = 0;

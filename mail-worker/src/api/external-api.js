@@ -5,6 +5,8 @@ import { proxyJson, syncRequest, jsonBytes, parseJson, boundedBody } from '../se
 const base = '/external/accounts';
 for (const method of ['get', 'post']) app[method](base, c => proxyJson(c, '/v1/accounts'));
 app.get(base + '/:id', c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id'))));
+app.get(base + '/:id/requests/:requestId', c => proxyJson(c,
+  '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/requests/' + encodeURIComponent(c.req.param('requestId'))));
 app.delete(base + '/:id', c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id'))));
 app.put(base + '/:id/credentials', c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/credentials'));
 for (const action of ['connect', 'pause', 'resume', 'oauth/start', 'proton/start', 'proton/complete']) app.post(base + '/:id/' + action, c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/' + action));

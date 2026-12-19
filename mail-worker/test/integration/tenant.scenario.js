@@ -96,6 +96,19 @@ it('joins invitation and cookie login to a real sync service for five isolated t
   }
 
   const [one, two] = sessions;
+  // This pre-seeded account has no credentials. It exercises durable failed
+  // operations without contacting a mail provider or sending a real email.
+  const attempt = {source:'external', accountId:'shared-account', requestId:'same-attempt', kind:'send',
+    message:{to:['recipient@example.test'],text:'synthetic'}};
+  const submit = body => request('/unified/messages/send',{method:'POST',headers:one.headers,body});
+  const first = await (await submit(attempt)).json();
+  expect(first.data.operation.state).toBe('failed');
+  const lookup = '/external/accounts/shared-account/requests/same-attempt';
+  expect((await (await request(lookup,{headers:one.headers})).json()).data.operation.id).toBe(first.data.operation.id);
+  expect((await request(lookup,{headers:two.headers})).status).toBe(404);
+  expect((await (await submit(attempt)).json()).data.operation.id).toBe(first.data.operation.id);
+  expect((await submit({...attempt,message:{...attempt.message,text:'different'}})).status).toBe(409);
+  expect((await submit({...attempt,message:{...attempt.message,text:'猫'.repeat(22000)}})).status).toBe(413);
   const privateRef = encodeSourceRef({ source: 'external', accountId: `tenant-${one.id}-account-2`, id: 'shared-message' });
   const path = '/unified/messages/' + privateRef;
   const owned = await (await request(path, { headers: one.headers })).json();

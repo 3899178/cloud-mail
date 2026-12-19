@@ -291,7 +291,10 @@ describe('mailbox sidebar', () => {
     expect(w.get('[aria-label="展开邮箱列表"]').attributes('aria-expanded')).toBe('true')
     await flushPromises()
     expect(w.text()).toContain('qq@test')
+    api.request.mockResolvedValue(page([message('same')]))
+    useUnifiedStore().items=[message('same')]
     await w.get('[data-select-all]').trigger('click')
+    expect(useUnifiedStore().items[0]?.ref).toBe('same')
     expect(useUnifiedStore().selection).toEqual({source:'all',accountId:null})
   })
 })
@@ -807,5 +810,91 @@ describe('returning to a hidden mail tab', () => {
     resolveOld({operation:{id:'send-1',state:'running'}})
     await flushPromises()
     expect(w.text()).toContain('操作成功')
+  })
+})
+
+describe('desktop account diagnostics',()=>{
+  it('filters 50 same-provider accounts, exposes incomplete ingestion and drops stale guidance offline',async()=>{
+    const accounts=Array.from({length:50},(_,i)=>({...account,id:String(i),address:'user'+i+'@test',status:'active',errorCode:null}))
+    accounts[49].health={lastSuccessAt:1000,pendingMessageCount:1,phase:'partial'}
+    accounts[49].status='error'
+    api.request.mockResolvedValue({accounts,observedAt:181000})
+    const w=render(Binding);await flushPromises()
+    expect(w.findAll('.summary')).toHaveLength(50)
+    await w.get('.health-tools button:last-child').trigger('click')
+    expect(w.findAll('.summary')).toHaveLength(1)
+    expect(w.get('.summary').text()).toContain('3 分钟前')
+    await w.get('.summary').trigger('click')
+    expect(w.get('.diagnosis').text()).toContain('1 封邮件超出')
+    api.request.mockResolvedValueOnce({account:accounts[49]})
+    await w.findAll('button').find(b=>b.text()==='重试收录超限邮件').trigger('click')
+    await flushPromises()
+    expect(api.request).toHaveBeenCalledWith('/external/accounts/49/connect',expect.objectContaining({body:{retryOversized:true}}))
+    api.request.mockRejectedValue(new Error('offline'))
+    await useUnifiedStore().loadAccounts()
+    expect(w.get('.summary').text()).toContain('状态待刷新')
+    expect(w.get('[data-reauth="49"]').element.disabled).toBe(true)
+  })
+  it('suppresses empty results on an incomplete response',async()=>{
+    api.request.mockResolvedValue({...page([]),incomplete:true})
+    const w=render(Unified);await flushPromises()
+    expect(w.text()).toContain('列表不完整')
+    expect(w.text()).not.toContain('暂无邮件')
+  })
+})
+
+describe('desktop send safeguards',()=>{
+  const active={...account,status:'active',errorCode:null}
+  it('requires a sender for all mail and never substitutes another after removal',async()=>{
+    const w=render(Composer),store=useUnifiedStore()
+    store.accounts=[active,{...active,id:'2',address:'other@test'}]
+    w.vm.open();await flushPromises()
+    expect(w.get('select').element.value).toBe('')
+    await w.get('input[placeholder]').setValue('target@test')
+    await w.get('form').trigger('submit')
+    expect(api.request).not.toHaveBeenCalled()
+    await w.get('select').setValue('2')
+    store.accounts=[active]
+    await w.get('form').trigger('submit')
+    expect(api.request).not.toHaveBeenCalled()
+  })
+  it.each(['reply@example.test',''])('respects explicit Reply-To including ambiguous headers (%s)',async replyTo=>{
+    const w=render(Composer)
+    useUnifiedStore().accounts=[active]
+    w.vm.open({...message('mail'),replyTo},'reply');await flushPromises()
+    expect(w.get('input[placeholder]').element.value).toBe(replyTo)
+    expect(w.text()).toContain('Reply-To')
+  })
+  it('preflights the entire UTF-8 JSON payload, including escapes, before submitting',async()=>{
+    const w=render(Composer)
+    useUnifiedStore().accounts=[active];w.vm.open();await flushPromises()
+    await w.get('input[placeholder]').setValue('target@test')
+    await w.get('textarea').setValue('猫"\n'.repeat(10000))
+    await w.get('form').trigger('submit')
+    expect(api.request).not.toHaveBeenCalled()
+    expect(w.text()).toContain('超出')
+    await w.get('textarea').setValue('ok')
+    api.request.mockResolvedValue({operation:{state:'succeeded'}})
+    await w.get('form').trigger('submit');await flushPromises()
+    expect(api.request).toHaveBeenCalledTimes(1)
+  })
+  it('checks a lost response by the original request identifier without posting twice',async()=>{
+    api.request.mockRejectedValueOnce(new Error('lost')).mockResolvedValueOnce({operation:{id:'found',accountId:'1',kind:'send',state:'succeeded'}})
+    const w=render(Composer)
+    useUnifiedStore().accounts=[active];w.vm.open();await flushPromises()
+    await w.get('input[placeholder]').setValue('target@test')
+    await w.get('form').trigger('submit');await flushPromises()
+    const {requestId}=api.request.mock.calls[0][1].body
+    expect(requestId).toBeTruthy()
+    await w.get('.actions button[type=button]').trigger('click');await flushPromises()
+    expect(api.request.mock.calls.map(([path])=>path)).toEqual(['/unified/messages/send','/external/accounts/1/requests/'+requestId])
+    expect(w.text()).toContain('操作成功')
+  })
+  it('protects a draft containing only CC',async()=>{
+    const w=render(Composer)
+    useUnifiedStore().accounts=[active];w.vm.open();await flushPromises()
+    await w.findAll('input')[1].setValue('cc@test')
+    await w.get('header button').trigger('click')
+    expect(w.text()).toContain('继续编辑')
   })
 })

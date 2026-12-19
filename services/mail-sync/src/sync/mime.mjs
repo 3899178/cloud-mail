@@ -14,6 +14,18 @@ async function* boundedAttachment(content, signal) {
   }
 }
 
+// Empty string means an explicit but ambiguous Reply-To. Only an absent
+// header permits the caller to fall back to From.
+function replyTarget(parser, headers) {
+  const count = (parser.headerLines || []).filter(line => line.key === 'reply-to').length;
+  if (!count && !headers?.has('reply-to')) return undefined;
+  const entries = headers?.get('reply-to')?.value;
+  const address = entries?.[0]?.address;
+  if (count !== 1 || entries?.length !== 1 || typeof address !== 'string' ||
+      Buffer.byteLength(address) > 320 || !/^[^\s<>@,;\x00]+@[^\s<>@,;\x00]+$/.test(address)) return '';
+  return address;
+}
+
 export async function parseMime(source, { stage, signal }) {
   const parser = new MailParser({ skipHtmlToText: true, skipTextToHtml: true, skipImageLinks: true });
   let rawBytes = 0; let headers; let text = ''; let html = ''; const attachments = [];
@@ -51,7 +63,7 @@ export async function parseMime(source, { stage, signal }) {
       }
     }
     await input;
-    return { subject: headers?.get('subject') || '', from: headers?.get('from')?.text || '', text, html, attachments,
+    return { replyTo: replyTarget(parser, headers), subject: headers?.get('subject') || '', from: headers?.get('from')?.text || '', text, html, attachments,
       async cleanup() { for (const attachment of attachments) await attachment.staged.cleanup(); } };
   } catch (error) { parser.destroy(); source.destroy?.(); await input.catch(() => {}); for (const attachment of attachments) await attachment.staged.cleanup(); throw error; }
 }

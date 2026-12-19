@@ -10,7 +10,16 @@ import { createAttachments } from './attachments.mjs';
 import { createReconciliation } from './reconciliation.mjs';
 import { parseMailSearch, mailSearchPredicate } from '../../../../shared/unified-mail/search.mjs';
 
-const accountDto = r => ({ id: r.id, provider: r.provider, address: r.address, status: r.status, errorCode: r.error_code, createdAt: r.created_at });
+const accountQuery = `SELECT a.*, h.attempted,h.retry_at,h.succeeded,h.failed,h.failures,h.phase,
+  (SELECT count(*) FROM oversized_messages o WHERE o.owner_id=a.owner_id AND o.account_id=a.id) AS pending
+  FROM accounts a LEFT JOIN sync_health h ON h.owner_id=a.owner_id AND h.account_id=a.id`;
+const accountDto = r => ({ id: r.id, provider: r.provider, address: r.address, status: r.status, errorCode: r.error_code, createdAt: r.created_at,
+  ...(r.attempted == null ? {} : { health: {
+    lastAttemptAt: r.attempted, nextRetryAt: r.status === 'error' ? r.retry_at : null, lastSuccessAt: r.succeeded, lastFailureAt: r.failed,
+    failureCount: r.failures, phase: r.phase, pendingMessageCount: r.pending,
+    reasonCode: r.phase === 'partial' ? 'PAYLOAD_TOO_LARGE' : r.error_code,
+  } }),
+});
 const messageDto = (r, detail = false) => ({ ref: r.ref, accountId: r.account_id, source: 'external', receivedAt: r.received_at, subject: r.subject, from: r.sender, unread: Boolean(r.unread), folder: r.folder, ...(detail ? { text: r.text_body, html: r.html_body } : {}) });
 const operationDto = r => ({ id: r.id, accountId: r.account_id, ref: r.ref, kind: r.kind, state: r.state, errorCode: r.error_code, createdAt: r.created_at, updatedAt: r.updated_at });
 const deviceDto = r => ({ id: r.id, label: r.label, createdAt: r.created_at, expiresAt: r.expires_at, revokedAt: r.revoked_at, scopes: ['notifications'] });
@@ -52,7 +61,7 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
   const owner = who => identifier(who);
   function accountRow(who, id) {
     owner(who); identifier(id);
-    const row = get('SELECT * FROM accounts WHERE owner_id=? AND id=?', who, id);
+    const row = get(accountQuery + ' WHERE a.owner_id=? AND a.id=?', who, id);
     if (!row) fail('NOT_FOUND'); return row;
   }
   function messageRow(who, ref) {
@@ -69,8 +78,39 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       return accountDto(accountRow(who, id));
     },
     get(who, id) { return accountDto(accountRow(who, id)); },
-    list(who) { owner(who); return all('SELECT * FROM accounts WHERE owner_id=? ORDER BY created_at,id', who).map(accountDto); },
-    scheduled() { return all("SELECT owner_id,id,status FROM accounts WHERE status IN ('active','connecting','error') ORDER BY owner_id,id").map(r => ({ ownerId: r.owner_id, accountId: r.id, status: r.status })); },
+    list(who) { owner(who); return all(accountQuery + ' WHERE a.owner_id=? ORDER BY a.created_at,a.id', who).map(accountDto); },
+    beginSync(who, id) {
+      return transaction(() => {
+        accounts.setStatus(who, id, 'connecting');
+        run(`INSERT INTO sync_health(owner_id,account_id,attempted,phase) VALUES(?,?,?,'checking')
+          ON CONFLICT(owner_id,account_id) DO UPDATE SET attempted=excluded.attempted,phase='checking',retry_at=NULL`, who, id, clock());
+      });
+    },
+    finishSync(who, id, status, code = null) {
+      return transaction(() => {
+        const partial = status === 'partial';
+        if (status === 'active') {
+          run("UPDATE sync_health SET succeeded=?,failures=0,phase='complete' WHERE owner_id=? AND account_id=?", clock(), who, id);
+        } else if (partial) {
+          run("UPDATE sync_health SET failures=0,phase='partial' WHERE owner_id=? AND account_id=?", who, id);
+        } else {
+          const now = clock();
+          const failures = accountRow(who, id).failures;
+          const delay = 30000 * 2 ** Math.min(failures, 5);
+          const retryAt = status === 'error' ? now + Math.min(900000, delay + Math.floor(Math.random() * 3000)) : null;
+          run("UPDATE sync_health SET failed=?,retry_at=?,failures=failures+1,phase='failed' WHERE owner_id=? AND account_id=?", now, retryAt, who, id);
+        }
+        // Older clients must not report a partial sweep as fully synchronized.
+        return accounts.setStatus(who, id, partial ? 'error' : status, partial ? 'SYNC_FAILED' : code);
+      });
+    },
+    scheduled() {
+      return all(`SELECT a.owner_id,a.id,a.status FROM accounts a
+        LEFT JOIN sync_health h ON h.owner_id=a.owner_id AND h.account_id=a.id
+        WHERE a.status IN ('active','connecting','error')
+        AND (a.status<>'error' OR h.retry_at IS NULL OR h.retry_at<=?) ORDER BY a.owner_id,a.id`, clock())
+        .map(r => ({ ownerId: r.owner_id, accountId: r.id, status: r.status }));
+    },
     setStatus(who, id, status, code = null) {
       accountRow(who, id); choice(status, ['pending', 'connecting', 'active', 'paused', 'needs-auth', 'error']);
       run('UPDATE accounts SET status=?,error_code=? WHERE owner_id=? AND id=?', status, errorCode(code), who, id);
@@ -124,7 +164,11 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
           const body = text(m.text ?? '', 2 * 1024 * 1024, true); const html = text(m.html ?? '', 2 * 1024 * 1024, true);
           batchBytes += Buffer.byteLength(body) + Buffer.byteLength(html); if (batchBytes > 8 * 1024 * 1024) fail('PAYLOAD_TOO_LARGE');
           if (typeof m.unread !== 'boolean') fail('INVALID_INPUT');
-          inserted += Number(run('INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,account_id,source_id) DO NOTHING', who, id, ref, sourceId, m.receivedAt, m.subject ?? '', m.from ?? '', body, html, Number(m.unread), folder).changes);
+          const created = Number(run('INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,account_id,source_id) DO NOTHING', who, id, ref, sourceId, m.receivedAt, m.subject ?? '', m.from ?? '', body, html, Number(m.unread), folder).changes);
+          inserted += created;
+          if (created && m.replyTo !== undefined) {
+            run('INSERT INTO reply_addresses VALUES(?,?,?)', who, ref, text(m.replyTo, 320, true));
+          }
         }
         if (advanceCheckpoint) run('INSERT INTO checkpoints VALUES(?,?,?,?) ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET value=excluded.value', who, id, folder, JSON.stringify(clean));
         return { inserted, checkpoint: clean };
@@ -142,13 +186,37 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       const more = rows.length > limit; const items = rows.slice(0, limit).map(r => messageDto(r));
       return { items, nextCursor: more ? encodeCursor(items.at(-1)) : null };
     },
-    get(who, ref) { return { ...messageDto(messageRow(who, ref), true), attachments: attachments.list(who, ref) }; },
+    get(who, ref) {
+      const message = messageDto(messageRow(who, ref), true);
+      const reply = get('SELECT address FROM reply_addresses WHERE owner_id=? AND ref=?', who, ref);
+      if (reply) message.replyTo = reply.address;
+      return { ...message, attachments: attachments.list(who, ref) };
+    },
   };
   const operationRow = (who, id) => {
     owner(who); identifier(id); const r = get('SELECT * FROM operations WHERE owner_id=? AND id=?', who, id);
     if (!r) fail('NOT_FOUND'); return r;
   };
   const operations = {
+    byRequest(who, accountId, requestId, fingerprint) {
+      owner(who); identifier(accountId); identifier(requestId);
+      const row = get('SELECT operation_id, fingerprint FROM send_requests WHERE owner_id=? AND account_id=? AND request_id=?', who, accountId, requestId);
+      if (!row) {
+        if (fingerprint !== undefined) return null;
+        fail('NOT_FOUND');
+      }
+      if (fingerprint !== undefined && row.fingerprint !== fingerprint) fail('CONFLICT');
+      return operations.get(who, row.operation_id);
+    },
+    reserve(who, input, requestId, fingerprint) {
+      return transaction(() => {
+        const prior = operations.byRequest(who, input.accountId, requestId, fingerprint);
+        if (prior) return { prior };
+        const operation = operations.create(who, input);
+        run('INSERT INTO send_requests VALUES(?,?,?,?,?)', who, input.accountId, requestId, operation.id, fingerprint);
+        return { operation };
+      });
+    },
     recover() {
       run("UPDATE operations SET state=CASE WHEN kind IN ('send','reply','forward') THEN 'uncertain' ELSE 'failed' END,error_code=CASE WHEN kind IN ('send','reply','forward') THEN 'SEND_UNCERTAIN' ELSE 'SYNC_FAILED' END,updated_at=? WHERE state IN ('queued','running')", clock());
     },

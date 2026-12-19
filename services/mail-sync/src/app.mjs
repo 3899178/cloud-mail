@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { MailError, fail, verifyGatewayAssertion } from '../../../shared/unified-mail/index.mjs';
+import { MailError, fail, gatewayJsonLimit, verifyGatewayAssertion } from '../../../shared/unified-mail/index.mjs';
 import { createWorkLimits } from './core/limits.mjs';
 import { createMailService } from './sync/service.mjs';
 import { mountMailRoutes } from './routes/mail.mjs';
@@ -22,7 +22,7 @@ async function boundedBody(request, deadline) {
       if (interrupted) fail('BUSY');
       if (done) break;
       length += value.byteLength;
-      if (length > 65536) { cancel(); fail('PAYLOAD_TOO_LARGE'); }
+      if (length > gatewayJsonLimit) { cancel(); fail('PAYLOAD_TOO_LARGE'); }
       chunks.push(value);
     }
   } finally {
@@ -68,7 +68,7 @@ export function createSyncApp({ store, gatewayKey, clock = Date.now, registry, c
     c.set('body', body);
     await next();
   });
-  app.get('/v1/accounts', c => c.json({ accounts: store.accounts.list(c.get('ownerId')) }));
+  app.get('/v1/accounts', c => c.json({ accounts: store.accounts.list(c.get('ownerId')), observedAt: clock() }));
   app.get('/v1/accounts/:id', c => c.json({ account: store.accounts.get(c.get('ownerId'), c.req.param('id')) }));
   app.get('/v1/messages', c => {
     const limit = c.req.query('limit');

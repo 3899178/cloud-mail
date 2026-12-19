@@ -35,7 +35,12 @@ export function mountMailRoutes(app, { store, service, callbackGatewayOwner = 'o
       return c.json({ account: store.credentials.replaceProtocol(owner(c), account.id, value) });
     } });
   });
-  app.post('/v1/accounts/:id/connect', async c => c.json({ account: await service.engine.syncAccount({ ownerId: owner(c), accountId: c.req.param('id'), signal: c.req.raw.signal }) }));
+  app.post('/v1/accounts/:id/connect', async c => {
+    const retryOversized = c.get('body').length > 0 && json(c).retryOversized === true;
+    return c.json({ account: await service.engine.syncAccount({
+      ownerId: owner(c), accountId: c.req.param('id'), signal: c.req.raw.signal, retryOversized
+    }) });
+  });
   app.post('/v1/accounts/:id/pause', async c => {
     return service.lifecycle.transition(owner(c), c.req.param('id'), {
       begin: () => store.accounts.setStatus(owner(c), c.req.param('id'), 'paused'),
@@ -93,7 +98,10 @@ export function mountMailRoutes(app, { store, service, callbackGatewayOwner = 'o
   });
   app.post('/v1/send', async c => {
     const body = json(c); if (!['send', 'reply', 'forward'].includes(body.kind)) fail('INVALID_INPUT');
-    return c.json({ operation: await service.actions.execute({ ownerId: owner(c), accountId: body.accountId, ref: body.ref, kind: body.kind, message: body.message, signal: c.req.raw.signal }) });
+    return c.json({ operation: await service.actions.execute({ ownerId: owner(c), accountId: body.accountId, ref: body.ref, kind: body.kind, requestId: body.requestId, message: body.message, signal: c.req.raw.signal }) });
   });
+  app.get('/v1/accounts/:id/requests/:requestId', c => c.json({
+    operation: store.operations.byRequest(owner(c), c.req.param('id'), c.req.param('requestId'))
+  }));
   app.get('/v1/operations', c => c.json({ operations: store.operations.list(owner(c)) }));
 }

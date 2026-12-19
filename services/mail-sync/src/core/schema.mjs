@@ -4,6 +4,17 @@ CREATE TABLE IF NOT EXISTS accounts (
   status TEXT NOT NULL DEFAULT 'pending', error_code TEXT, created_at INTEGER NOT NULL,
   PRIMARY KEY(owner_id,id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS sync_health (
+  owner_id TEXT NOT NULL, account_id TEXT NOT NULL, attempted INTEGER NOT NULL,
+  succeeded INTEGER, failed INTEGER, retry_at INTEGER, failures INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL,
+  PRIMARY KEY(owner_id,account_id),
+  FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE
+) STRICT;
+CREATE TABLE IF NOT EXISTS oversized_messages (
+  owner_id TEXT NOT NULL, account_id TEXT NOT NULL, source_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  PRIMARY KEY(owner_id,account_id,source_id),
+  FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE IF NOT EXISTS credentials (
   owner_id TEXT NOT NULL, account_id TEXT NOT NULL, kind TEXT NOT NULL, envelope TEXT NOT NULL,
   PRIMARY KEY(owner_id,account_id,kind),
@@ -26,6 +37,16 @@ CREATE TABLE IF NOT EXISTS operations (
   owner_id TEXT NOT NULL, id TEXT NOT NULL, account_id TEXT NOT NULL, ref TEXT,
   kind TEXT NOT NULL, state TEXT NOT NULL, error_code TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY(owner_id,id), FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE
+) STRICT;
+CREATE TABLE IF NOT EXISTS send_requests (
+  owner_id TEXT NOT NULL, account_id TEXT NOT NULL, request_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  PRIMARY KEY(owner_id,account_id,request_id),
+  FOREIGN KEY(owner_id,operation_id) REFERENCES operations(owner_id,id) ON DELETE CASCADE
+) STRICT;
+CREATE TABLE IF NOT EXISTS reply_addresses (
+  owner_id TEXT NOT NULL, ref TEXT NOT NULL, address TEXT NOT NULL,
+  PRIMARY KEY(owner_id,ref), FOREIGN KEY(owner_id,ref) REFERENCES messages(owner_id,ref) ON DELETE CASCADE
 ) STRICT;
 CREATE TABLE IF NOT EXISTS devices (
   owner_id TEXT NOT NULL, id TEXT NOT NULL, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,

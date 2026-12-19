@@ -19,6 +19,11 @@ it.each([false,true])('delivers a new composer message through actual backend va
  const deliveries=[],handles=[],records=new Map(),validationErrors=[]
  const actions=createActions({
   store:{accounts:{get:(owner,id)=>{expect([owner,id]).toEqual(['owner',sender.id]);return sender}},operations:{
+   byRequest:()=>null,
+   reserve(owner,value,requestId){
+     expect(requestId).toMatch(/^[a-f0-9-]{36}$/)
+     return {operation:this.create(owner,value)}
+   },
    create:(_owner,value)=>{const result={id:'one-send',...value};records.set(result.id,result);return result},
    update:(_owner,id,value)=>{const result={...records.get(id),...value};records.set(id,result);return result}
   }},

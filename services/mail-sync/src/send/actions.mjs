@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { decodeSourceRef, fail } from '../../../../shared/unified-mail/index.mjs';
 import { providerCode } from '../providers/errors.mjs';
 import { text } from '../core/validation.mjs';
@@ -7,7 +8,16 @@ const sends = new Set(['send', 'reply', 'forward']);
 const address = value => { text(value, 320); if (!/^[^\s<>@,;\r\n]+@[^\s<>@,;\r\n]+$/.test(value)) fail('INVALID_INPUT'); return value; };
 export function createActions({ store, registry, limits, uploads, lifecycle = createAccountLifecycle({ store }) }) {
   const pending = new Map();
-  async function execute({ ownerId, accountId, ref = null, kind, message = {}, signal, lease }) {
+  async function execute({ ownerId, accountId, ref = null, kind, message = {}, requestId, signal, lease }) {
+    let fingerprint;
+    if (requestId !== undefined) {
+      if (!sends.has(kind) || !message || typeof message !== 'object' || Array.isArray(message)) fail('INVALID_INPUT');
+      // Object key order is immaterial. Recipient and attachment order is not.
+      const fields = Object.keys(message).sort().map(name => [name, message[name]]);
+      fingerprint = createHash('sha256').update(JSON.stringify([kind, ref, fields])).digest('hex');
+      const existing = store.operations.byRequest(ownerId, accountId, requestId, fingerprint);
+      if (existing) return existing;
+    }
     const account = store.accounts.get(ownerId, accountId);
     let source;
     if (ref) { source = store.messages.get(ownerId, ref); if (source.accountId !== accountId) fail('NOT_FOUND'); }
@@ -27,7 +37,12 @@ export function createActions({ store, registry, limits, uploads, lifecycle = cr
         outgoing.attachments.push({ filename: a.filename, contentType: a.contentType, content: store.attachments.stream(ownerId, ref, a.id) });
       }
     }
-    const operation = store.operations.create(ownerId, { accountId, ref, kind });
+    const input = { accountId, ref, kind };
+    const reservation = requestId === undefined
+      ? { operation: store.operations.create(ownerId, input) }
+      : store.operations.reserve(ownerId, input, requestId, fingerprint);
+    if (reservation.prior) return reservation.prior;
+    const { operation } = reservation;
     store.operations.update(ownerId, operation.id, { state: 'running' });
     let session; let submitting = false;
     try {

@@ -17,6 +17,6 @@ export function plainBody(html){
 export function replyAddress(value){
   const raw=String(value||'').trim()
   if(/[\r\n]/.test(raw))return ''
-  const candidate=raw.match(/<([^<>]+)>/)?.[1]||raw
+  const candidate=raw.match(/^(?:"[^"]*"|[^<>,;@"]*)\s*<([^<>]+)>$/)?.[1]||raw
   return /^[^\s<>@,;]+@[^\s<>@,;]+$/.test(candidate)?candidate:''
 }
