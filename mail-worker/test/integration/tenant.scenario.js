@@ -85,6 +85,12 @@ it('joins invitation and cookie login to a real sync service for five isolated t
     expect(feed.data.items.map(item => item.subject).sort()).toEqual([`Local mail ${id}`, `Test mail ${id} slot 1`, `Test mail ${id} slot 2`]);
     expect((await (await request(search + other, { headers })).json()).data.items).toEqual([]);
 
+    await env.db.prepare('UPDATE email SET unread=1 WHERE user_id=?').bind(id).run();
+    const unread = (await (await request(search + id + '&readState=unread', { headers })).json()).data;
+    expect(unread.incomplete).toBe(false);
+    expect(unread.readState).toBe('unread');
+    expect(unread.items.map(item => item.subject).sort()).toEqual([`Test mail ${id} slot 1`, `Test mail ${id} slot 2`]);
+
     const sharedRef = encodeSourceRef({ source: 'external', accountId: 'shared-account', id: 'shared-message' });
     const detail = await (await request('/unified/messages/' + sharedRef, { headers })).json();
     expect(detail.data.message.text).toBe(`Synthetic private body tenant-${id} slot-1`);

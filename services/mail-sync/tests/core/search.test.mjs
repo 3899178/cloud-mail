@@ -76,3 +76,24 @@ test('authenticated message API passes search through and keeps results inside a
   assert.equal(r.status, 200);
   const data = await r.json(); assert.equal(data.items.length, 1); assert.equal(data.items[0].subject, 'needle');
 });
+
+test('applies unread before pagination and explicitly confirms the applied filter',async t=>{
+  const {store,options}=await fixture(t);account(store);account(store,'other')
+  ingest(store,owner,'acc-1',Array.from({length:52},(_,i)=>({...mail('read-'+i,3000),subject:'notice',unread:false})))
+  ingest(store,owner,'acc-1',[{...mail('a',2000),subject:'notice A',unread:true},{...mail('b',1000),subject:'notice B',unread:true},{...mail('c',999),subject:'other',unread:true}])
+  ingest(store,'other','acc-1',[{...mail('private'),subject:'notice private',unread:true}])
+  const key=new Uint8Array(32).fill(19), app=createSyncApp({store,gatewayKey:key,clock:options.clock})
+  async function get(params){
+    const path='/v1/messages?search=notice&searchField=subject&limit=1&'+params
+    const token=await signGatewayAssertion({key,ownerId:owner,method:'GET',path,now:options.clock()})
+    return app.request(path,{headers:{'x-gateway-assertion':token}})
+  }
+  const first=await (await get('readState=unread')).json()
+  assert.equal(first.readState,'unread')
+  assert.equal(first.items[0].subject,'notice A')
+  assert.ok(first.nextCursor)
+  const second=await (await get('readState=unread&cursor='+encodeURIComponent(first.nextCursor))).json()
+  assert.equal(second.items[0].subject,'notice B')
+  assert.equal(second.nextCursor,null)
+  assert.equal((await get('readState=false')).status,400)
+})

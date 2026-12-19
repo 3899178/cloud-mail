@@ -1,7 +1,7 @@
 import { encodeSourceRef, decodeCursor, encodeCursor, fail } from '../../../shared/unified-mail/index.mjs';
 import { localDto } from './unified-local';
 import { syncRequest, boundedBody, parseJson } from './sync-gateway';
-import { parseMailSearch, mailSearchPredicate } from '../../../shared/unified-mail/search.mjs';
+import { parseReadState, parseMailSearch, mailSearchPredicate } from '../../../shared/unified-mail/search.mjs';
 const BATCH = 200;
 // Auxiliary index is operator-created. No DDL or changes to legacy mail schema here.
 async function advanceIndex(db) {
@@ -53,12 +53,14 @@ async function localPage(c, {
   limit,
   cursor,
   accountId,
-  search
+  search,
+  unreadOnly
 }) {
   const db = c.env.db;
   await advanceIndex(db);
   const owner = c.get('user').userId;
   const filters = ['e.user_id=?', 'a.user_id=?', 'e.is_del=0', 'a.is_del=0', 'e.type=0'];
+  if (unreadOnly) filters.push('e.unread=0');
   const args = [owner, owner];
   const filter = mailSearchPredicate(search, { subject: ['e.subject'], sender: ['e.name', 'e.send_email'], body: ['e.text', 'e.content'] });
   if (filter.sql) { filters.push(filter.sql); args.push(...filter.args); }
@@ -81,6 +83,7 @@ export async function unifiedFeed(c) {
     limit = q.limit === undefined ? 50 : Number(q.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('INVALID_INPUT');
   const search = parseMailSearch(q.search, q.searchField);
+  const unreadOnly = parseReadState(q.readState) === 'unread';
   const source = q.source || 'all';
   if (!['all', 'cloud-mail', 'external'].includes(source)) fail('INVALID_INPUT');
   if (q.cursor) decodeCursor(q.cursor);
@@ -89,7 +92,8 @@ export async function unifiedFeed(c) {
     limit: limit + 1,
     cursor: q.cursor,
     accountId: q.accountId,
-    search
+    search,
+    unreadOnly
   });
   let external = [],
     more = false,
@@ -98,12 +102,15 @@ export async function unifiedFeed(c) {
     const query = new URLSearchParams({
       limit: String(Math.min(limit + 1, 100))
     });
+    if (unreadOnly) query.set('readState', 'unread');
     if (q.cursor) query.set('cursor', q.cursor);
     if (q.accountId) query.set('accountId', q.accountId);
     if (search.text) { query.set('search', search.text); query.set('searchField', search.field); }
     const data = parseJson(await boundedBody(await syncRequest(c, {
       path: '/v1/messages?' + query.toString()
     }), 5 * 1024 * 1024));
+    // An older sync service silently ignores unknown parameters, even on empty pages.
+    if (unreadOnly && (data.readState !== 'unread' || data.items.some(row => row.unread !== true))) fail('SYNC_UNAVAILABLE');
     external = data.items;
     more = !!data.nextCursor;
   } catch (error) {
@@ -114,6 +121,7 @@ export async function unifiedFeed(c) {
   const items = ordered.slice(0, limit);
   return {
     items,
+    ...(unreadOnly ? { readState: 'unread' } : {}),
     nextCursor: !incomplete && items.length && (ordered.length > limit || more) ? encodeCursor(items.at(-1)) : null,
     incomplete,
     resetRequired: incomplete,

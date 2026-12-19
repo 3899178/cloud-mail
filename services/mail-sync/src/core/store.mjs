@@ -8,7 +8,7 @@ import { schema } from './schema.mjs';
 import { choice, errorCode, integer, text } from './validation.mjs';
 import { createAttachments } from './attachments.mjs';
 import { createReconciliation } from './reconciliation.mjs';
-import { parseMailSearch, mailSearchPredicate } from '../../../../shared/unified-mail/search.mjs';
+import { parseReadState, parseMailSearch, mailSearchPredicate } from '../../../../shared/unified-mail/search.mjs';
 
 const accountQuery = `SELECT a.*, h.attempted,h.retry_at,h.succeeded,h.failed,h.failures,h.phase,
   (SELECT count(*) FROM oversized_messages o WHERE o.owner_id=a.owner_id AND o.account_id=a.id) AS pending
@@ -174,17 +174,19 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
         return { inserted, checkpoint: clean };
       });
     },
-    list(who, { limit = 50, cursor, accountId, search, searchField } = {}) {
+    list(who, { limit = 50, cursor, accountId, search, searchField, readState } = {}) {
       owner(who); integer(limit, 1, 100);
       const filter = mailSearchPredicate(parseMailSearch(search, searchField), { subject: ['subject'], sender: ['sender'], body: ['text_body', 'html_body'] });
       const after = cursor == null ? null : decodeCursor(cursor);
       const args = [who]; let where = 'owner_id=?';
       if (accountId !== undefined) { accountRow(who, accountId); where += ' AND account_id=?'; args.push(accountId); }
+      const unreadOnly = parseReadState(readState) === 'unread';
+      if (unreadOnly) where += ' AND unread=1';
       if (filter.sql) { where += ' AND ' + filter.sql; args.push(...filter.args); }
       if (after) { where += ' AND (received_at<? OR (received_at=? AND ref<?))'; args.push(after.receivedAt, after.receivedAt, after.ref); }
       const rows = all(`SELECT ref,account_id,received_at,subject,sender,unread,folder FROM messages WHERE ${where} ORDER BY received_at DESC,ref DESC LIMIT ?`, ...args, limit + 1);
       const more = rows.length > limit; const items = rows.slice(0, limit).map(r => messageDto(r));
-      return { items, nextCursor: more ? encodeCursor(items.at(-1)) : null };
+      return { items, ...(unreadOnly ? { readState: 'unread' } : {}), nextCursor: more ? encodeCursor(items.at(-1)) : null };
     },
     get(who, ref) {
       const message = messageDto(messageRow(who, ref), true);

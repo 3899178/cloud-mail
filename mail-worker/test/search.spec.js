@@ -46,3 +46,20 @@ it('searches beyond the newest fifty rows with stable selected-account paginatio
  expect(items).toHaveLength(6);expect(new Set(items.map(m=>m.ref)).size).toBe(6);
  const denied=await req('source=cloud-mail&accountId=2&search=needle');expect((await denied.json()).data.items).toEqual([]);
 });
+
+it('filters local zero as unread, rejects invalid states and detects old sync services',async()=>{
+ await insert(1);await insert(2);await insert(3,{user:2,account:2})
+ await env.db.prepare('UPDATE email SET unread=CASE WHEN email_id=2 THEN 1 ELSE 0 END').run()
+ const r=await req('source=cloud-mail&readState=unread')
+ const result=(await r.json()).data
+ expect(result.items.map(i=>i.unread)).toEqual([true])
+ expect(result.readState).toBe('unread')
+ expect((await req('readState=no')).status).toBe(400)
+ env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test'
+ env.MAIL_SYNC={fetch:async()=>Response.json({items:[],nextCursor:null})}
+ const mixed=(await (await req('readState=unread')).json()).data
+ expect(mixed.incomplete).toBe(true)
+ expect(mixed.nextCursor).toBeNull()
+ expect(mixed.items.map(i=>i.source)).toEqual(['cloud-mail'])
+ expect((await req('source=external&readState=unread')).status).not.toBe(200)
+})

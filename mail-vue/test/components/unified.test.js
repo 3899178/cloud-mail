@@ -35,6 +35,33 @@ const account = {id:'1',provider:'qq',address:'qq@test',status:'needs-auth',erro
 
 describe('server-backed unified search',()=>{
   function storeOnly(){setActivePinia(createPinia());session.advance();session.authenticated=true;return useUnifiedStore()}
+  it('combines unread with search and never shows old-server results as filtered',async()=>{
+    api.request.mockImplementation(async(_, {query})=>({...page([message('one')]),readState:query.readState}))
+    const w=render(Unified);await flushPromises()
+    const s=useUnifiedStore()
+    await w.get('[data-search-text]').setValue('收据')
+    await w.get('[data-mail-search]').trigger('submit');await flushPromises()
+    s.nextCursor='old'
+    await w.get('[data-unread-only]').trigger('click');await flushPromises()
+    expect(api.request.mock.calls.at(-1)[1].query).toEqual({source:'all',limit:50,search:'收据',searchField:'all',readState:'unread'})
+    s.detail=message('one')
+    api.request.mockResolvedValue({message:message('one')})
+    let complete
+    api.request.mockImplementationOnce(()=>new Promise(resolve=>{complete=resolve}))
+    const pending=s.load({refresh:true})
+    s.applyOperation({state:'succeeded'},{kind:'read',ref:'one',unread:false})
+    expect(s.items).toEqual([])
+    expect(s.detail.unread).toBe(false)
+    complete({...page([message('one')]),readState:'unread'});await pending
+    expect(s.items).toEqual([])
+    expect(s.detail.unread).toBe(false)
+    api.request.mockResolvedValue(page([message('legacy')]))
+    await s.load()
+    expect(s.error).toBe('FILTER_UNAVAILABLE')
+    expect(s.items).toEqual([])
+    await w.get('[data-clear-search]').trigger('click');await flushPromises()
+    expect(api.request.mock.calls.at(-1)[1].query).toEqual({source:'all',limit:50})
+  })
   it('submits field and text to the server and clears back to the unfiltered collection',async()=>{
     api.request.mockImplementation(async(path,{query})=>page([message(query.search?'older-match':'head-mail')]))
     const w=render(Unified);await flushPromises()

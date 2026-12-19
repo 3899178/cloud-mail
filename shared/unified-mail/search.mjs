@@ -1,5 +1,10 @@
 import { fail } from './index.mjs';
 
+export function parseReadState(value = 'all') {
+  if (value !== 'all' && value !== 'unread') fail('INVALID_INPUT');
+  return value;
+}
+
 export function parseMailSearch(search = '', searchField = 'all') {
   if (typeof search !== 'string' || search.length > 200 || /[\u0000-\u001f\u007f]/u.test(search) ||
       !['all', 'subject', 'sender', 'body'].includes(searchField)) fail('INVALID_INPUT');

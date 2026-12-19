@@ -8,14 +8,15 @@ const terminal = operation => ['succeeded','failed'].includes(operation?.state)
 const newer = (a,b) => a.receivedAt>b.receivedAt || (a.receivedAt===b.receivedAt && a.ref>b.ref)
 export const useUnifiedStore = defineStore('unified', {
   // Never persisted: source refs, bodies, upload capabilities and credentials.
-  state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false, accountsObservedAt:null,
+  state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, unreadOnly:false, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false, accountsObservedAt:null,
     rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
     operation:null, operationError:'', listGeneration:0, detailGeneration:0, operationGeneration:0, accountGeneration:0 }),
   actions: {
-    setSearch(text,field='all') {
+    setSearch(text,field='all',unreadOnly=this.unreadOnly) {
       const next=parseMailSearch(text,field)
       this.clearMessages()
       this.search=next
+      this.unreadOnly=unreadOnly
     },
     select(source,accountId=null) {
       this.clearMessages()
@@ -45,17 +46,24 @@ export const useUnifiedStore = defineStore('unified', {
       const lease=session.lease(), generation=++this.listGeneration
       const boundary=refresh && !append && !this.incomplete && !this.resetRequired ? this.rangeEnd : null
       const query={source:this.selection.source,limit:50}
+      if(this.unreadOnly)query.readState='unread'
       if(this.search.text){query.search=this.search.text;query.searchField=this.search.field}
       if(this.selection.accountId!==null)query.accountId=this.selection.accountId
       this.listChanges=[]; this.loading=true; this.error=''
       try {
-        const firstQuery=append?{...query,cursor:this.nextCursor}:query
-        let data=await request('/unified/messages',{query:firstQuery,signal:lease.signal})
+        const getPage=async params=>{
+          const result=await request('/unified/messages',{query:params,signal:lease.signal})
+          if(params.readState==='unread' && (result.readState!=='unread'||result.items.some(row=>row.unread!==true))) {
+            throw Object.assign(new Error(),{code:'FILTER_UNAVAILABLE'})
+          }
+          return result
+        }
+        let data=await getPage(append?{...query,cursor:this.nextCursor}:query)
         lease.assertCurrent(); if(generation!==this.listGeneration)return
         const keepPreviousPages=append&&!data.incomplete&&!data.resetRequired
         if(append&&!keepPreviousPages) {
           // An old mixed-source cursor can skip newer local matches during an outage.
-          data=await request('/unified/messages',{query,signal:lease.signal})
+          data=await getPage(query)
           lease.assertCurrent();if(generation!==this.listGeneration)return
         }
         let fresh=[...data.items]
@@ -66,11 +74,11 @@ export const useUnifiedStore = defineStore('unified', {
           if(cursors.has(data.nextCursor))throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
           cursors.add(data.nextCursor)
           const previous=fresh.at(-1)
-          data=await request('/unified/messages',{query:{...query,cursor:data.nextCursor},signal:lease.signal})
+          data=await getPage({...query,cursor:data.nextCursor})
           lease.assertCurrent();if(generation!==this.listGeneration)return
           if(data.incomplete || data.resetRequired) {
             // Source recovery/outage invalidates the old multi-source cursor.
-            data=await request('/unified/messages',{query,signal:lease.signal})
+            data=await getPage(query)
             lease.assertCurrent();if(generation!==this.listGeneration)return
             fresh=[...data.items];break
           }
@@ -83,7 +91,7 @@ export const useUnifiedStore = defineStore('unified', {
         // Preserve confirmed changes only across the request that raced them.
         // Later snapshots remain authoritative for source-side restores and flags.
         for(const change of this.listChanges) {
-          if(change.kind==='trash')byRef.delete(change.ref)
+          if(change.kind==='trash' || (this.unreadOnly && change.kind==='read' && !change.unread))byRef.delete(change.ref)
           else if(change.kind==='read' && byRef.has(change.ref)) {
             byRef.set(change.ref,{...byRef.get(change.ref),unread:change.unread})
           }
@@ -100,7 +108,10 @@ export const useUnifiedStore = defineStore('unified', {
         if(this.detail && !keepPreviousPages) {
           const row=this.items.find(m=>m.ref===this.detail.ref)
           if(row)this.detail={...this.detail,...row}
-          if(!row || this.detailError)await this.revalidateDetail(lease,generation)
+          // A confirmed read can remove the selected row while this older page is in flight.
+          // Don't immediately replace it with another stale detail snapshot.
+          const confirmedRead=this.unreadOnly && this.listChanges.some(change=>change.kind==='read' && change.ref===this.detail.ref)
+          if(!confirmedRead && (!row || this.detailError))await this.revalidateDetail(lease,generation)
         }
       } catch(e) { if(lease.current() && generation===this.listGeneration && !quiet(e))this.error=codeOf(e) }
       finally { if(lease.current() && generation===this.listGeneration){this.loading=false;this.listChanges=[]} }
@@ -149,6 +160,7 @@ export const useUnifiedStore = defineStore('unified', {
         if(this.detail?.ref===context.ref)this.detail=null
       } else if(context.kind==='read') {
         const row=this.items.find(m=>m.ref===context.ref); if(row)row.unread=context.unread
+        if(this.unreadOnly && !context.unread)this.items=this.items.filter(m=>m.ref!==context.ref)
         if(this.detail?.ref===context.ref)this.detail.unread=context.unread
       }
     },
