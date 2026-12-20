@@ -7,6 +7,38 @@ import { createMailService } from '../../src/sync/service.mjs';
 import { createProviderRegistry } from '../../src/providers/registry.mjs';
 import { createImapSession } from '../../src/providers/imap.mjs';
 
+test('cancellation after TLS login disconnects the peer and resume opens a fresh IMAP session', { timeout: 15000 }, async t => {
+  const { store, options } = await fixture(t);
+  const server = await imapFixture(t);
+  const ownerId = 'u0';
+  const account = store.accounts.create(ownerId, { id: 'late', provider: 'imap', address: 'late@example.test' });
+  store.credentials.set(ownerId, account.id, 'protocol', JSON.stringify({
+    password: 'synthetic-only', config: {
+      imap: { host: 'fixture.test', port: server.port, secure: true },
+      smtp: { host: 'fixture.test', port: 465, secure: true },
+    },
+  }));
+  const controller = new AbortController();
+  const registry = createProviderRegistry({ store, sessionFactory: async args => {
+    const session = await createImapSession({ ...args, clock: options.clock, tlsOptions: { ca: server.ca },
+      endpointResolver: async () => ({ host: '127.0.0.1', port: server.port, servername: 'fixture.test' }) });
+    if (args.signal === controller.signal) controller.abort();
+    return session;
+  } });
+  t.after(() => registry.close());
+  await assert.rejects(registry.open({ ownerId, account, signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(server.state.connections, 1);
+  const deadline = Date.now() + 3000;
+  while (server.activeSockets() && Date.now() < deadline) await delay(10);
+  assert.equal(server.activeSockets(), 0);
+  const lease = await registry.open({ ownerId, account });
+  try {
+    assert.equal(server.state.connections, 2);
+    assert.equal(server.activeSockets(), 1);
+    assert.ok((await lease.folders()).some(folder => folder.id === 'INBOX'));
+  } finally { await lease.close(); }
+});
+
 test('another tenant receives a new IMAP message while a connection is waiting', { timeout: 15000 }, async t => {
   const { store, options, tick } = await fixture(t);
   const slow = await imapFixture(t);

@@ -9,7 +9,7 @@ async function tlsFixture(t, handler) {
   const server = createServer({ key: pems.private, cert: pems.cert }, socket => { sockets.add(socket); socket.on('error', () => {}); socket.on('close', () => sockets.delete(socket)); handler(socket); });
   await new Promise(resolve => server.listen(0, t.listenHost || '127.0.0.1', resolve));
   t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
-  return { port: server.address().port, ca: pems.cert };
+  return { port: server.address().port, ca: pems.cert, activeSockets: () => sockets.size };
 }
 const quote = value => JSON.stringify(String(value));
 export const wireMime = (id, text = 'Original body') => Buffer.from(`Message-ID: <${id}@example.test>\r\nFrom: sender@example.test\r\nTo: user@example.test\r\nSubject: ${id}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="wire"\r\n\r\n--wire\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text}\r\n--wire\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="test.bin"\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC/w==\r\n--wire--\r\n`);
