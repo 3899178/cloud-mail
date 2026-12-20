@@ -26,7 +26,7 @@
           </select>
         </div>
         <p v-if="store.accountsLoading && !store.accounts.length" role="status">正在读取状态…</p>
-        <p v-if="store.accountsError" role="alert">无法更新状态，保留上次记录。本地邮箱仍可用。<button @click="store.loadAccounts()">重试</button></p>
+        <p v-if="store.accountsError" role="alert">{{accountRefreshNotice(store.accountsError)}}<button :disabled="store.accountsLoading" @click="store.loadAccounts()">重试</button></p>
         <p v-if="!store.accounts.length && !store.accountsError && !store.accountsLoading" class="muted">尚未绑定外部邮箱</p>
         <p v-if="!filtered.length && store.accounts.length">没有符合条件的账号 <button @click="reset()">清除筛选</button></p>
         <button v-for="account in filtered" :style="{'--identity':accountColor(account.id)}" :key="account.id" class="external-account" :class="{selected:route.name==='unified' && store.selection.source==='external' && store.selection.accountId===account.id}" @click="choose('external',account.id)">
@@ -54,7 +54,7 @@ import {useUnifiedStore} from '@/store/unified.js'
 import {useUserStore} from '@/store/user.js'
 import {useUiStore} from '@/store/ui.js'
 import {hasPerm} from '@/perm/perm.js'
-import {accountStatus,needsAttention,accountColor} from '@/components/unified-mail/status.js'
+import {accountStatus,needsAttention,accountColor,accountRefreshNotice} from '@/components/unified-mail/status.js'
 const store=useUnifiedStore(),user=useUserStore(),ui=useUiStore(),router=useRouter(),route=useRoute()
 const expanded=ref(false)
 const {query,group,groups,onlyIssues:issuesOnly,issues,rows:filtered,reset}=useMailboxFilters(store)
@@ -72,14 +72,33 @@ function localChosen(){localInbox()}
 function manage(){expanded.value=false;router.push('/settings#external-mailboxes')}
 function compose(){ui.startCompose(route.name)}
 let timer
-function poll(){if(!document.hidden&&!store.accountsLoading)store.loadAccounts()}
+function offline(){store.invalidateAccounts()}
+function restored(event){if(event.persisted)poll()}
+function poll(){
+  if(document.hidden)return
+  if(navigator.onLine===false){offline();return}
+  if(store.accountsLoading)return
+  // Only expire the local snapshot here. Remote sync age uses server time.
+  if(!store.accountsError && store.accountsReceivedAt && Date.now()-store.accountsReceivedAt>=30000)
+    store.invalidateAccounts('STATUS_STALE')
+  store.loadAccounts()
+}
 onMounted(()=>{
   ui.asideShow=false
   poll()
   timer=setInterval(poll,10000)
   document.addEventListener('visibilitychange',poll)
+  window.addEventListener('offline',offline)
+  window.addEventListener('online',poll)
+  window.addEventListener('pageshow',restored)
 })
-onBeforeUnmount(()=>{clearInterval(timer);document.removeEventListener('visibilitychange',poll)})
+onBeforeUnmount(()=>{
+  clearInterval(timer)
+  document.removeEventListener('visibilitychange',poll)
+  window.removeEventListener('offline',offline)
+  window.removeEventListener('online',poll)
+  window.removeEventListener('pageshow',restored)
+})
 </script>
 <style scoped>
 .mailbox-sidebar{position:relative;flex:0 0 336px;width:336px;display:flex;height:100%;min-height:0;background:var(--el-bg-color);border-right:1px solid var(--el-border-color);z-index:20}.mailbox-rail{width:56px;flex-shrink:0;display:flex;flex-direction:column;gap:5px;overflow-y:auto;align-items:center;padding:10px 0;background:var(--aside-backgound,#25344d)}.mailbox-rail button{width:40px;min-height:40px;padding:0;border:0;background:transparent;color:#fff;font-size:21px;cursor:pointer;border-radius:8px}.mailbox-rail button:hover{background:#ffffff20}.mailbox-panel{width:280px;min-height:0;display:flex;flex-direction:column;overflow:hidden}.mailbox-heading,.local-heading{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:10px;font-size:13px}.mailbox-heading{font-size:17px}.mailbox-heading>button{display:none}.all-mailboxes{margin:0 10px 8px;text-align:left;padding:12px;display:grid;gap:6px}.all-mailboxes small,.muted{color:var(--el-text-color-secondary);font-size:12px}.local-accounts{flex:1;min-height:140px;height:auto!important}.external-accounts{max-height:38%;overflow-y:auto;flex-shrink:0;border-top:1px solid var(--el-border-color);padding-bottom:5px}.external-accounts p{font-size:12px;margin:10px}.external-account{display:grid;width:calc(100% - 20px);margin:5px 10px;padding:9px;text-align:left;gap:6px}.address{overflow-wrap:anywhere}.external-account small{font-size:11px;line-height:1.5;color:var(--el-text-color-secondary)}button{cursor:pointer;color:var(--el-text-color-primary);border:1px solid var(--el-border-color);border-radius:6px;background:var(--el-bg-color)}.selected{border-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.phone-backdrop{display:none}.feature-drawer{position:absolute;left:56px;top:0;bottom:0;width:280px;background:var(--aside-backgound,#25344d);z-index:30;display:flex;flex-direction:column;box-shadow:var(--el-box-shadow)}.feature-drawer :deep(.scroll){min-height:0;flex:1}.close-features{margin:10px;padding:8px}.primary-account{padding:12px;margin:10px}

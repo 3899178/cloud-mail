@@ -2,7 +2,7 @@
   <section class="external-binding">
     <div class="section-heading"><h2>外部邮箱</h2><button v-if="route.query.health==='attention'" @click="router.push('/unified')">← 返回邮件</button><button :disabled="busy || !!store.accountsError" @click="begin()">＋ 绑定邮箱</button><button :disabled="store.accountsLoading" @click="store.loadAccounts()">刷新状态</button></div>
     <p class="hint">绑定后仅同步新到达的正常邮件（含归档及规则分流）。服务商实际授权、连接和同步成功后才显示“已同步”。</p>
-    <p v-if="store.accountsError" role="alert">暂时无法更新账号状态。{{store.accountsReceivedAt?'上次读取于 '+absolute(store.accountsReceivedAt):'暂无历史记录'}}。本地邮箱仍可使用。</p>
+    <p v-if="store.accountsError" role="alert">{{accountRefreshNotice(store.accountsError)}}{{store.accountsReceivedAt?'上次读取于 '+absolute(store.accountsReceivedAt):'暂无历史记录'}}。</p>
     <p v-if="!store.accounts.length && !store.accountsError && !store.accountsLoading">尚未绑定外部邮箱。</p>
 
     <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
@@ -97,7 +97,7 @@ import { useUnifiedStore } from '@/store/unified.js'
 import { useUserStore } from '@/store/user.js'
 import { session } from '@/auth/session.js'
 import { request } from '@/request/unified.js'
-import { bindingError, accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale, issueCategory, retryState } from './status.js'
+import { bindingError, accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale, issueCategory, retryState, accountRefreshNotice } from './status.js'
 const store=useUnifiedStore()
 const owner=useUserStore()
 const opened=ref(false), editing=ref(null), challenge=ref(null), busy=ref(false), error=ref(''), notice=ref(''), removing=ref(null)

@@ -4,6 +4,9 @@ import { request } from '@/request/unified.js'
 import { parseMailSearch } from '../../../shared/unified-mail/search.mjs'
 const codeOf = e => e?.response?.data?.error?.code || e?.error?.code || e?.code || 'REQUEST_FAILED'
 const quiet = e => ['STALE_SESSION','ERR_CANCELED','AbortError'].includes(codeOf(e))
+// Keep request handles outside Pinia state, separate from send and download leases.
+const accountPolls = new WeakMap()
+const accountPollTimeout = 15000
 const terminal = operation => ['succeeded','failed'].includes(operation?.state)
 const desktopFeatures = features => ({
   unreadFilter: features?.unreadFilter === true,
@@ -65,12 +68,30 @@ export const useUnifiedStore = defineStore('unified', {
         this.openingAccountId=null
       }
     },
+    invalidateAccounts(reason='OFFLINE') {
+      this.accountGeneration++
+      this.accountsError=reason
+      this.accountsLoading=false
+      accountPolls.get(this)?.abort()
+      accountPolls.delete(this)
+    },
     async loadAccounts() {
       const lease=session.lease(), generation=++this.accountGeneration
+      accountPolls.get(this)?.abort()
+      const controller=new AbortController()
+      accountPolls.set(this,controller)
+      const signal=AbortSignal.any([lease.signal,controller.signal])
+      const expiresAt=Date.now()+accountPollTimeout
+      const timer=setTimeout(()=>{
+        if(lease.current() && generation===this.accountGeneration)this.invalidateAccounts('STATUS_TIMEOUT')
+      },accountPollTimeout)
+      signal.addEventListener('abort',()=>clearTimeout(timer),{once:true})
       this.accountsLoading=true
       try {
-        const data=await request('/external/accounts',{signal:lease.signal})
+        const data=await request('/external/accounts',{signal})
         lease.assertCurrent(); if(generation!==this.accountGeneration)return
+        // A sleeping tab can dispatch a buffered response before its overdue timer.
+        if(Date.now()>=expiresAt){this.invalidateAccounts('STATUS_TIMEOUT');return}
         if(!Array.isArray(data.accounts))throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
         this.accountsReceivedAt=Date.now()
         this.features=desktopFeatures(data.features)
@@ -86,7 +107,11 @@ export const useUnifiedStore = defineStore('unified', {
         })
         this.accountsError=''
       } catch(e) { if(lease.current() && generation===this.accountGeneration && !quiet(e)) this.accountsError=codeOf(e) }
-      finally { if(lease.current() && generation===this.accountGeneration)this.accountsLoading=false }
+      finally {
+        clearTimeout(timer)
+        if(accountPolls.get(this)===controller)accountPolls.delete(this)
+        if(lease.current() && generation===this.accountGeneration)this.accountsLoading=false
+      }
     },
     async savePreferences(id,body) {
       const lease=session.lease()

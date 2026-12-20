@@ -24,6 +24,13 @@ export function issueCategory(a, observedAt) {
   return 'sync'
 }
 
+export function accountRefreshNotice(code) {
+  if (code === 'OFFLINE') return '浏览器已离线，恢复联网后将重新检查邮箱状态。'
+  if (code === 'STATUS_TIMEOUT') return '账号状态查询超时，稍后自动重试。'
+  if (code === 'STATUS_STALE') return '正在重新核对邮箱状态。'
+  return '暂时无法更新账号状态。本地邮箱仍可使用。'
+}
+
 export function accountStatus(account, observedAt) {
   if (retryState(account, observedAt) === 'waiting') return '等待自动重试'
   if (account.health?.pendingMessageCount && ['active','connecting'].includes(account.status) ||
