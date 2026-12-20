@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
 import {fixture, account, ingest, owner, masterKey} from './helpers.mjs';
 import {openStore} from '../../src/core/store.mjs';
 import {createSyncApp} from '../../src/app.mjs';
@@ -15,6 +16,87 @@ function client(store, clock, registry) {
   }
   return {request,service:app.services};
 }
+
+// A downgraded scheduler only sees accounts.status. Exercise its exact query
+// on a separate SQLite connection, without using the new store's owner filter.
+const legacySchedule = db => db.prepare("SELECT owner_id,id,status FROM accounts WHERE status IN ('active','connecting','error') ORDER BY owner_id,id").all();
+async function legacyFixture(t) {
+  let db;
+  // Close the observer before the shared fixture removes the database on Windows.
+  t.after(()=>db?.close());
+  const f=await fixture(t);
+  db=new DatabaseSync(f.options.dbPath);
+  return {...f,db};
+}
+
+test('legacy scheduling stays stopped, then restores only the affected mailboxes and original errors',async t=>{
+  const {store:s,options,db}=await legacyFixture(t);
+  for (const who of [owner,'other']) {
+    for (const [status,code] of [['active'],['connecting'],['pending'],['error','RATE_LIMITED'],
+      ['paused'],['needs-auth','AUTH_REQUIRED'],['paused','STORAGE_FULL']]) {
+      const id=code || status;
+      account(s,who,id);
+      s.accounts.setStatus(who,id,status,code);
+    }
+  }
+  const original=s.accounts.list(owner);
+  const unaffected=s.accounts.list('other');
+  const suspend={revision:1,suspended:true};
+  s.owners.apply(owner,suspend);
+  assert.deepEqual(legacySchedule(db).map(a=>a.owner_id),['other','other','other']);
+  assert.ok(s.accounts.list(owner).every(a=>a.status==='paused'));
+  assert.throws(()=>s.accounts.setStatus(owner,'active','pending'));
+  assert.throws(()=>account(s,owner,'late'));
+  assert.deepEqual(s.accounts.list('other'),unaffected);
+  s.owners.apply(owner,suspend);
+  s.owners.apply(owner,{...suspend,revision:2});
+  assert.throws(()=>s.owners.apply(owner,{revision:1,suspended:false}),{code:'CONFLICT'});
+  assert.equal(legacySchedule(db).length,3);
+  s.close();
+  const next=openStore(options);
+  try {
+    assert.equal(legacySchedule(db).length,3);
+    next.owners.apply(owner,{revision:3,suspended:false});
+    assert.deepEqual(next.accounts.list(owner),original);
+    assert.deepEqual(next.accounts.list('other'),unaffected);
+    next.accounts.setStatus(owner,'active','paused');
+    next.owners.apply(owner,{revision:4,suspended:true});
+    next.owners.apply(owner,{revision:5,suspended:false});
+    assert.equal(next.accounts.get(owner,'active').status,'paused');
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version,1);
+  } finally { next.close(); }
+});
+
+test('opening a pre-guard database backfills suspension before any old scheduler can read it again',async t=>{
+  const {store:s,options,db}=await legacyFixture(t);
+  account(s); s.accounts.setStatus(owner,'acc-1','active');
+  account(s,owner,'manual'); s.accounts.setStatus(owner,'manual','paused');
+  s.close();
+  db.prepare('INSERT INTO owner_state(owner_id,revision,suspended) VALUES(?,4,1)').run(owner);
+  assert.equal(legacySchedule(db).length,1);
+  const next=openStore(options);
+  try {
+    assert.equal(legacySchedule(db).length,0);
+    next.owners.apply(owner,{revision:5,suspended:false});
+    assert.equal(next.accounts.get(owner,'acc-1').status,'active');
+    assert.equal(next.accounts.get(owner,'manual').status,'paused');
+  } finally { next.close(); }
+});
+
+test('a failed compatibility pause rolls back the owner decision and keeps the change retryable',async t=>{
+  const {store:s,db}=await legacyFixture(t);
+  account(s); s.accounts.setStatus(owner,'acc-1','active');
+  db.exec("CREATE TRIGGER simulate_failure BEFORE UPDATE OF status ON accounts BEGIN SELECT RAISE(ABORT,'synthetic'); END");
+  const suspend={revision:1,suspended:true};
+  assert.throws(()=>s.owners.apply(owner,suspend),/synthetic/);
+  assert.equal(s.owners.suspended(owner),false);
+  assert.equal(s.accounts.get(owner,'acc-1').status,'active');
+  db.exec('DROP TRIGGER simulate_failure');
+  s.owners.apply(owner,suspend);
+  assert.equal(legacySchedule(db).length,0);
+  s.owners.apply(owner,{revision:2,suspended:false});
+  assert.equal(s.accounts.get(owner,'acc-1').status,'active');
+});
 
 test('owner suspension survives restart and preserves individual pauses, tenant boundaries and messages',async t=>{
   const f=await fixture(t);

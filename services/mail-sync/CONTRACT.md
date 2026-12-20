@@ -349,6 +349,14 @@ Each account includes optional `preferences` for display only. Older servers omi
 
 The authenticated owner and external account ID address one row in `external_account_preferences`, removed by foreign key cascade on unlink. Existing Cloud Mail addresses retain their original local controls. The table is additive at SQLite user version 1. Updates never change provider credentials, outbound identity, delivery order, synchronization state, or the active sender. Pinned accounts appear first within each filtered view. A paused account can be organized without resuming it.
 
+## Owner suspension across scheduler versions
+
+The signed gateway delivers `POST /v1/owner/state` with a positive integer revision and a boolean suspended flag. The authenticated owner is the only target. A matching retry is safe. Older revisions and conflicting decisions with the same revision are rejected. The D1 queue retries until it receives the expected acknowledgement. See the [Worker migration notes](../../mail-worker/migrations/README.md#external-mailbox-suspension).
+
+Suspension, revocation of transient authorizations and the compatibility pause commit in one SQLite transaction. Affected mailboxes that were not already paused retain their original status and safe error code in `owner_paused_accounts`. The regular status becomes `paused` so a previous scheduler also skips the mailbox. SQLite rejects attempts to resume or add mailboxes for a suspended owner. During startup the service repairs missing compatibility pauses from earlier decisions before scheduling work. Restoration drains outstanding work and restores only the system pauses. Manual and capacity pauses remain unchanged. The schema stays at version 1. Old services cannot authorize an owner restoration.
+
+This protects background scheduling for decisions already delivered to SQLite. A pending site change, a stale restore or a direct API on an older service still requires operator reconciliation. Keep the signed gateway and owner restrictions in place. Verify [downgrade prerequisites](../../deploy/README.md#backup-rollout-and-rollback) before switching images.
+
 ## Personal web pilot
 
 For the owner's approved first rollout, set Worker variable `MAIL_SYNC_ALLOWED_OWNER_IDS` to the exact authenticated owner ID (currently `1`, after production identity verification). The gateway refuses external requests from every other owner before signing or sending them to AWS; request headers, query strings and JSON cannot override this. Original Cloud Mail operations remain available. The optional variable accepts comma-separated positive IDs; malformed or empty configured values fail closed. Leaving it unset retains the eventual multi-user behavior. OAuth callbacks resolve their one-time state before applying the same owner restriction to completion.

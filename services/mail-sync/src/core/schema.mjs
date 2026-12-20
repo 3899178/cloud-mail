@@ -7,6 +7,22 @@ CREATE TABLE IF NOT EXISTS accounts (
   status TEXT NOT NULL DEFAULT 'pending', error_code TEXT, created_at INTEGER NOT NULL,
   PRIMARY KEY(owner_id,id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS owner_paused_accounts (
+  owner_id TEXT NOT NULL, account_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status<>'paused'), error_code TEXT,
+  PRIMARY KEY(owner_id,account_id),
+  FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE
+) STRICT;
+-- Older clients can try to resume during a downgrade. Refuse the transition
+-- until a signed owner restoration has committed in the compatible service.
+CREATE TRIGGER IF NOT EXISTS owner_block_resume BEFORE UPDATE OF status ON accounts
+WHEN NEW.status<>'paused' AND EXISTS (
+  SELECT 1 FROM owner_state WHERE owner_id=NEW.owner_id AND suspended=1
+)
+BEGIN SELECT RAISE(ABORT,'OWNER_SUSPENDED'); END;
+CREATE TRIGGER IF NOT EXISTS owner_block_binding BEFORE INSERT ON accounts
+WHEN EXISTS (SELECT 1 FROM owner_state WHERE owner_id=NEW.owner_id AND suspended=1)
+BEGIN SELECT RAISE(ABORT,'OWNER_SUSPENDED'); END;
 CREATE TABLE IF NOT EXISTS external_account_preferences (
   owner_id TEXT NOT NULL, account_id TEXT NOT NULL,
   alias TEXT NOT NULL, group_name TEXT NOT NULL,

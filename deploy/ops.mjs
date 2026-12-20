@@ -79,6 +79,21 @@ function rolloutUnlocked(config,{apply=false}={}){
  durable(join(plan.root,'applied.json'),JSON.stringify({image:plan.image,appliedAt:new Date().toISOString()},null,2));
  return {applied:true,image:plan.image,caddyAfter:plan.candidateSha256};
 }
+// Executed by Node inside the current image. Return only the verdict. A
+// previous image may have no owner-state support even at the same DB version.
+function checkRollbackDatabase() {
+ const {DatabaseSync}=require('node:sqlite');
+ const db=new DatabaseSync(process.argv[1],{readOnly:true});
+ try {
+  db.exec('BEGIN');
+  if(db.prepare('PRAGMA user_version').get().user_version!==1)throw Error('SCHEMA_MISMATCH');
+  const owners=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_state'").get();
+  if(owners && db.prepare(`SELECT 1 FROM owner_state o JOIN accounts a ON a.owner_id=o.owner_id
+    WHERE o.suspended=1 AND a.status<>'paused' LIMIT 1`).get()){
+   process.stdout.write('UNSAFE_OWNER_STATE');
+  }else process.stdout.write('OK');
+ } finally { db.close(); }
+}
 export function rollback(config,options={}){
  return options.apply?withCaddyLock(config.caddyPath,()=>rollbackUnlocked(config,options)):rollbackUnlocked(config,options);
 }
@@ -98,7 +113,9 @@ function rollbackUnlocked(config,{apply=false,runCommand=run,checkPrivate=privat
  }else{
  // Probe SQLite with the current image, read-only. Never restore a backup DB
  // over live mail or run an older schema migration against newer data.
- command(['run','--rm','--network','none','--read-only','--user','10001:10001','--entrypoint','node','-v',join(root,'data')+':/data:ro',receipt.image,'-e','const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync("/data/mail.sqlite",{readOnly:true});if(d.prepare("PRAGMA user_version").get().user_version!==1)process.exit(1);d.close()']);
+ const verdict=command(['run','--rm','--network','none','--read-only','--user','10001:10001','--entrypoint','node','-v',join(root,'data')+':/data:ro',receipt.image,'-e',`(${checkRollbackDatabase.toString()})()`,'/data/mail.sqlite']).toString().trim();
+ if(verdict==='UNSAFE_OWNER_STATE')code('ROLLBACK_WOULD_RESUME_SUSPENDED_OWNER');
+ if(verdict!=='OK')code('ROLLBACK_DATABASE_UNVERIFIED');
  const env=join(root,'release.env');renameSync(env,join(root,'release.env.before-rollback'));durable(env,`MAIL_SYNC_IMAGE=${receipt.previousImage}\nPRIVATE_ROOT=${root}\n`);
  rollbackCompose(['up','-d','--no-build','--wait','mail-sync']);
  }

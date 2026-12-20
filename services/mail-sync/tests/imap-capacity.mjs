@@ -4,10 +4,11 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture } from './core/helpers.mjs';
+import { fixture, masterKey } from './core/helpers.mjs';
 import { imapFixture, wireMime } from './protocol/fixtures.mjs';
 import { openStore } from '../src/core/store.mjs';
-import { createMailService } from '../src/sync/service.mjs';
+import { createSyncApp } from '../src/app.mjs';
+import { signGatewayAssertion } from '../../../shared/unified-mail/index.mjs';
 import { createProviderRegistry } from '../src/providers/registry.mjs';
 import { createImapSession } from '../src/providers/imap.mjs';
 
@@ -40,6 +41,7 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
     }
   }
   let store = initial;
+  let app;
   function start(gates = new Map()) {
     const registry = createProviderRegistry({ store, sessionFactory: async args => {
       const gate = gates.get(args.account.id);
@@ -49,7 +51,8 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
       return createImapSession({ ...args, clock: options.clock, tlsOptions: { ca: provider.ca },
         endpointResolver: async () => ({ host: '127.0.0.1', port, servername: 'fixture.test' }) });
     } });
-    return createMailService({ store, registry, clock: options.clock });
+    app = createSyncApp({ store, registry, clock: options.clock, gatewayKey: masterKey });
+    return app.services;
   }
   let service = start();
   const count = field => [...providers.values()].reduce((sum, p) => sum + p.state[field], 0);
@@ -193,6 +196,55 @@ test('50 scheduled TLS IMAP accounts across restart, delivery, move and removal'
       first.resolve();
       stalled.resolve();
     }
+
+    // Exercise the signed suspension boundary with live TLS provider fixtures,
+    // including a restart and a manually paused mailbox in the affected tenant.
+    async function changeOwner(revision, suspended) {
+      const path = '/v1/owner/state', method = 'POST';
+      const body = JSON.stringify({ revision, suspended });
+      const token = await signGatewayAssertion({
+        key: masterKey, ownerId: 'u0', method, path, body, now: options.clock(),
+      });
+      const response = await app.request(path, { method, body, headers: { 'x-gateway-assertion': token } });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { revision, suspended });
+    }
+    const manual = pairs[0];
+    store.accounts.setStatus(...manual, 'paused');
+    await changeOwner(1, true);
+    await service.close();
+    store.close();
+    store = openStore(options);
+    service = start();
+    const blocked = providers.values().next().value.state;
+    const priorConnections = blocked.connections;
+    const previousRows = count('metadataRows');
+    for (const [i, { state }] of [...providers.values()].entries()) {
+      const key = 'u' + i + '-during-pause';
+      state.folders.get('INBOX').push({ uid: 3, key, subject: key, internalDate: oldDate,
+        raw: wireMime(key, 'body-' + key), unread: true, modseq: ++state.modseq });
+    }
+    tick(30001);
+    await service.scheduler.tick();
+    assert.equal(blocked.connections, priorConnections);
+    assert.equal(count('metadataRows') - previousRows, 40);
+    for (const [owner, id] of pairs) {
+      assert.equal(list(owner, id).length, owner === 'u0' ? 2 : 3);
+    }
+    await changeOwner(2, false);
+    await service.scheduler.tick();
+    assert.equal(blocked.connections - priorConnections, 9);
+    assert.equal(count('metadataRows') - previousRows, 49);
+    assert.equal(store.accounts.get(...manual).status, 'paused');
+    for (const [owner, id] of pairs) {
+      const arrivals = list(owner, id).filter(m => m.subject === owner + '-during-pause');
+      assert.equal(arrivals.length, id === manual[1] ? 0 : 1);
+      if (!arrivals.length) continue;
+      const full = store.messages.get(owner, arrivals[0].ref);
+      assert.deepEqual(await store.attachments.read(owner, full.ref, full.attachments[0].id), Buffer.from([0, 1, 2, 255]));
+    }
+    console.log(JSON.stringify({ phase: 'tenant stop, restart and resume', uninterrupted: 40,
+      caughtUp: 9, stillPaused: 1, peakRssKiB: process.resourceUsage().maxRSS }));
   } finally {
     await service.close();
     store.close();

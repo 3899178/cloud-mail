@@ -63,6 +63,22 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
     catch (e) { db.exec('ROLLBACK'); throw e; }
   };
   const owner = who => identifier(who);
+  // Legacy schedulers ignore owner_state. Snapshot only non-paused mailboxes
+  // so we never resume a manual or capacity-related pause. Called inside the
+  // same transaction as the decision, including on a retried acknowledgement.
+  function pauseForOwner(who) {
+    run(`INSERT INTO owner_paused_accounts(owner_id,account_id,status,error_code)
+      SELECT owner_id,id,status,error_code FROM accounts WHERE owner_id=? AND status<>'paused'
+      ON CONFLICT(owner_id,account_id) DO NOTHING`, who);
+    run("UPDATE accounts SET status='paused',error_code=NULL WHERE owner_id=? AND status<>'paused'", who);
+  }
+  // Repair decisions persisted by an earlier owner-aware build before any
+  // scheduler can start. Reject startup if the snapshot cannot be committed.
+  try {
+    transaction(() => {
+      for (const row of all('SELECT owner_id FROM owner_state WHERE suspended=1')) pauseForOwner(row.owner_id);
+    });
+  } catch (e) { db.close(); vault.close(); throw e; }
   const owners = {
     suspended(who) {
       owner(who);
@@ -80,9 +96,15 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
           ON CONFLICT(owner_id) DO UPDATE SET revision=excluded.revision, suspended=excluded.suspended`,
           who, revision, Number(suspended));
         if (suspended) {
+          pauseForOwner(who);
           run('DELETE FROM oauth_states WHERE owner_id=?', who);
           run('DELETE FROM device_enrollments WHERE owner_id=?', who);
           run('UPDATE devices SET revoked_at=? WHERE owner_id=? AND revoked_at IS NULL', clock(), who);
+        } else if (prior?.suspended) {
+          run(`UPDATE accounts AS a SET status=p.status,error_code=p.error_code
+            FROM owner_paused_accounts AS p WHERE a.owner_id=? AND a.status='paused'
+            AND p.owner_id=a.owner_id AND p.account_id=a.id`, who);
+          run('DELETE FROM owner_paused_accounts WHERE owner_id=?', who);
         }
         return { revision, suspended };
       });
