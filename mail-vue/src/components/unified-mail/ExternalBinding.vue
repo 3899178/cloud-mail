@@ -47,7 +47,7 @@
     <p v-if="store.accounts.length && !rows.length">没有符合条件的账号</p>
     <div class="health-list">
       <article v-for="account in rows" :key="account.id" class="bound-account" :style="{'--identity':accountColor(account.id)}">
-        <button class="summary" :aria-expanded="selected===account.id" @click="selected=selected===account.id?null:account.id;removing=null">
+        <button :ref="el=>{if(el && account.id===selected)selectedSummary=el}" class="summary" :aria-expanded="selected===account.id" @click="selected=selected===account.id?null:account.id;removing=null">
           <strong class="account-title">
             <span v-if="account.preferences?.pinned" class="pin">置顶</span>
             <span v-if="account.preferences?.alias">{{account.preferences.alias}} · </span>
@@ -95,7 +95,7 @@ const store=useUnifiedStore()
 const owner=useUserStore()
 const opened=ref(false), editing=ref(null), challenge=ref(null), busy=ref(false), error=ref(''), notice=ref(''), removing=ref(null)
 const route=useRoute(), router=useRouter()
-const selected=ref(null), bindingForm=ref(null), organizing=ref(null)
+const selected=ref(null), selectedSummary=ref(null), bindingForm=ref(null), organizing=ref(null)
 const {query,group,groups,onlyIssues,issues,rows,reset}=useMailboxFilters(store,route.query.health==='attention',selected)
 const working=reactive(new Set()), results=reactive(new Map())
 const locked=a=>!!store.accountsError || working.has(a.id) || editing.value?.id===a.id || organizing.value===a.id
@@ -234,7 +234,7 @@ async function act(account,action){
     if(action==='delete'){
       results.delete(id)
       notice.value=account.address+' 已解绑'
-      if(store.selection.source==='external'&&store.selection.accountId===id)store.select('all')
+      store.forgetAccount(id)
     }else results.set(id,actionResult(data.account))
     if(removing.value===id)removing.value=null
     await store.loadAccounts()
@@ -243,6 +243,15 @@ async function act(account,action){
   }finally{if(current())working.delete(id)}
 }
 onMounted(()=>{
+  const target=store.readingPosition?.targetId
+  if(route.query.health==='attention' && target && !store.accountsError && rows.value.some(a=>a.id===target)){
+    selected.value=target
+    nextTick(()=>{
+      if(disposed || selected.value!==target)return
+      selectedSummary.value?.focus({preventScroll:true})
+      selectedSummary.value?.scrollIntoView?.({block:'nearest'})
+    })
+  }
   if(!store.accountsLoading)store.loadAccounts()
   const {externalOAuth,...query}=route.query
   if(!externalOAuth)return

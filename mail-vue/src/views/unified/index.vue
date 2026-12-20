@@ -14,16 +14,16 @@
     </form>
     <p v-if="store.incomplete" class="status-banner" role="status">邮件列表不完整：部分邮箱暂不可用，已显示可读取的邮件；恢复后将刷新列表。<button @click="refresh">重新读取</button></p>
     <p v-if="attentionCount && !store.incomplete && !store.error && !store.accountsError" class="status-banner attention-banner" role="status">
-      ⚠ {{attentionCount}} 个账号需要处理，部分邮件可能尚未收录。<button @click="router.push('/settings?health=attention#external-mailboxes')">查看原因</button>
+      ⚠ {{attentionCount}} 个账号需要处理，部分邮件可能尚未收录。<button @click="showDiagnosis">查看原因</button>
     </p>
     <p v-if="store.error" class="status-banner" role="alert">{{store.error==='FILTER_UNAVAILABLE'?'当前服务暂不支持未读筛选，请清除筛选后重试。':store.error==='LOCAL_INDEX_NOT_READY'?'本地邮件索引正在初始化，请稍候。':`读取失败：${store.error}`}}<button @click="refresh">重试</button><button @click="router.push('/inbox')">打开原收件箱</button></p>
     <p v-if="store.loading && !store.items.length" class="status-banner" role="status">正在读取邮件…</p>
     <p v-if="store.detailError && !store.detail" class="status-banner" role="alert">正文读取失败，请重新选择邮件。{{store.detailError}}</p>
     <div class="unified-columns">
-      <section class="message-list" aria-label="统一邮件列表">
+      <section ref="listPane" class="message-list" aria-label="统一邮件列表" tabindex="-1">
         <p v-if="!store.loading && !store.error && !store.incomplete && !store.items.length && (attentionCount || store.accountsError)" class="empty">部分账号的同步状态需要核对。当前已收录范围内没有符合条件的邮件。</p>
         <p v-else-if="completeList && !store.items.length" class="empty">{{store.search.text?'未找到匹配邮件':store.unreadOnly?'暂无未读邮件':'暂无邮件'}}</p>
-        <button v-for="message in store.items" :key="message.ref" :data-message-ref="message.ref" class="message-row" :class="{unread:message.unread,selected:store.detail?.ref===message.ref}" @click="openMessage($event,message.ref)">
+        <button v-for="message in store.items" :key="message.ref" :data-message-ref="message.ref" class="message-row" :class="{unread:message.unread,selected:store.detail?.ref===message.ref}" @click="openMessage(message.ref)">
           <span class="row-top"><strong :title="message.from">{{message.from || '未知发件人'}}</strong><time :title="date(message.receivedAt)">{{compactDate(message.receivedAt)}}</time></span>
           <span class="subject">{{message.subject || '（无主题）'}}</span>
           <small class="row-origin" :style="{borderLeft:'3px solid '+accountColor(message.accountId),paddingLeft:'6px'}">{{message.source==='cloud-mail'?'Cloud Mail':sourceAccount(message)?.provider || '外部'}} · <span v-if="message.source==='external' && sourceAccount(message)?.preferences?.alias">{{sourceAccount(message).preferences.alias}} · </span>{{sourceAccount(message)?.address || (message.source==='cloud-mail'?'本地邮箱':'外部邮箱')}} · {{folderName(message.folder)}}</small>
@@ -31,7 +31,7 @@
         </button>
         <button v-if="store.nextCursor && !store.resetRequired" class="load-more" :disabled="store.loading" @click="store.load({append:true})">读取更多</button>
       </section>
-      <section class="message-detail" aria-label="邮件正文">
+      <section ref="detailPane" class="message-detail" aria-label="邮件正文" tabindex="-1">
         <p v-if="store.detailError && store.detail" role="alert">正文读取失败：{{store.detailError}}</p>
         <template v-if="store.detail">
           <div class="detail-actions"><button ref="backButton" @click="backToList">← 列表</button><button data-mark-read :disabled="operationBusy" @click="store.mutate('read',store.detail.ref,{unread:!store.detail.unread})">{{store.detail.unread?'标为已读':'标为未读'}}</button><button v-if="store.detail.source==='external' || hasPerm('email:delete')" data-trash :disabled="operationBusy" @click="confirmTrash=true">删除</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('reply')">回复</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('forward')">转发</button></div>
@@ -67,8 +67,9 @@ const store=useUnifiedStore(),ui=useUiStore(),router=useRouter(),confirmTrash=re
 const searchText=ref(store.search.text),searchField=ref(store.search.field)
 watch(()=>store.search,value=>{searchText.value=value.text;searchField.value=value.field},{flush:'sync'})
 const localStore=useAccountStore(),owner=useUserStore()
-const attentionCount=computed(()=>store.accounts.filter(a=>needsAttention(a,store.accountsObservedAt) &&
-  (store.selection.source==='all' || store.selection.source==='external' && store.selection.accountId===a.id)).length)
+const affected=computed(()=>store.accounts.filter(a=>needsAttention(a,store.accountsObservedAt) &&
+  (store.selection.source==='all' || store.selection.source==='external' && store.selection.accountId===a.id)))
+const attentionCount=computed(()=>affected.value.length)
 const completeList=computed(()=>!store.loading && !store.nextCursor && !store.error && !store.incomplete &&
   !store.resetRequired && !attentionCount.value && !store.accountsError && !(store.accountsLoading && !store.accountsReceivedAt) &&
   store.items.every(item=>item.source!=='external' || externalById.value.has(item.accountId)))
@@ -98,17 +99,47 @@ let importController,importRevision=0
 function cancelImport(notice=false){importRevision++;importController?.abort();importing.value=false;importProgress.value=null;if(notice)actionError.value='已取消读取，未打开转发 / 回复窗口。'}
 const viewLease=session.lease()
 const backButton=ref(null),unreadButton=ref(null),searchInput=ref(null)
-let previousRow
-async function openMessage(event,ref){
-  previousRow=event.currentTarget
+const listPane=ref(null),detailPane=ref(null)
+function rowFor(ref){
+  return Array.from(listPane.value?.querySelectorAll('[data-message-ref]') || [])
+    .find(row=>row.dataset.messageRef===ref)
+}
+function showDiagnosis(){
+  const detail=store.detail
+  const target=detail?.source==='external' && affected.value.find(a=>a.id===detail.accountId)
+  const list=listPane.value
+  const top=list.getBoundingClientRect().top
+  const anchor=Array.from(list.querySelectorAll('[data-message-ref]')).find(row=>row.getBoundingClientRect().bottom>top)
+  // Only the current session can use this one-shot return position. Never put
+  // an address, message reference or search string in the navigation URL.
+  const position={
+    targetId:(target || (affected.value.length===1 && affected.value[0]))?.id,
+    listTop:list.scrollTop,anchor:anchor?.dataset.messageRef,offset:anchor?.getBoundingClientRect().top-top,
+    detailRef:detail?.ref,detailTop:detailPane.value.scrollTop
+  }
+  store.readingPosition=position
+  router.push('/settings?health=attention#external-mailboxes')
+}
+function restorePosition(position){
+  const list=listPane.value
+  list.scrollTop=position.listTop
+  const row=position.anchor && rowFor(position.anchor)
+  if(row)list.scrollTop+=row.getBoundingClientRect().top-list.getBoundingClientRect().top-position.offset
+  const reading=position.detailRef && position.detailRef===store.detail?.ref
+  if(reading)detailPane.value.scrollTop=position.detailTop
+  const pane=reading?detailPane.value:list
+  pane.focus({preventScroll:true})
+}
+async function openMessage(ref){
   await store.open(ref)
   await nextTick()
   if(store.detail?.ref===ref && window.innerWidth<=1060)backButton.value?.focus()
 }
 function backToList(){
+  const ref=store.detail?.ref
   store.detailGeneration++;store.operationGeneration++
   store.detail=null;store.operation=null;confirmTrash.value=false
-  nextTick(()=>(previousRow?.isConnected?previousRow:unreadButton.value || searchInput.value)?.focus())
+  nextTick(()=>(rowFor(ref) || unreadButton.value || searchInput.value)?.focus())
 }
 function refresh(){indexAttempts=0;cancelRetry?.();store.load({refresh:true})}
 function toggleUnread(){submitSearch(!store.unreadOnly)}
@@ -129,7 +160,10 @@ async function compose(kind){
   finally{if(lease.current()&&alive&&revision===importRevision)importing.value=false}
 }
 function trash(){confirmTrash.value=false;store.mutate('trash',store.detail.ref)}
-watch(()=>store.detail?.ref,()=>{cancelImport();confirmTrash.value=false;actionError.value=''})
+watch(()=>store.detail?.ref,()=>{
+  cancelImport();confirmTrash.value=false;actionError.value=''
+  if(detailPane.value)detailPane.value.scrollTop=0
+})
 watch(()=>[store.selection.source,store.selection.accountId],()=>{indexAttempts=0;if(viewLease.current())store.load()})
 watch(()=>store.error,error=>{
   cancelRetry?.()
@@ -141,10 +175,29 @@ watch(()=>store.operation,operation=>{
   else if(!operation||!['queued','running'].includes(operation.state))polls=0
 },{immediate:true})
 function visible(){if(!document.hidden&&viewLease.current()&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})}
-onMounted(()=>{store.load();refreshTimer=setInterval(()=>{if(viewLease.current()&&!document.hidden&&!store.loading&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})},10000);document.addEventListener('visibilitychange',visible)})
+onMounted(()=>{
+  const position=store.readingPosition
+  store.readingPosition=null
+  // Restore the cached view before the network answers. A slow refresh must
+  // never steal the cursor or undo scrolling that happened after returning.
+  if(position)restorePosition(position)
+  store.load({refresh:!!position})
+  refreshTimer=setInterval(visible,10000)
+  document.addEventListener('visibilitychange',visible)
+})
 // The store owns the pending write across route changes. Session changes and
 // selecting another message still invalidate its response. Stop only view timers.
-onBeforeUnmount(()=>{alive=false;cancelImport();store.listGeneration++;store.detailGeneration++;store.loading=false;cancelRetry?.();cancelPoll?.();clearInterval(refreshTimer);document.removeEventListener('visibilitychange',visible)})
+onBeforeUnmount(()=>{
+  alive=false
+  cancelImport()
+  if(viewLease.current()){
+    store.listGeneration++;store.detailGeneration++
+    store.openingAccountId=null
+    store.loading=false
+  }
+  cancelRetry?.();cancelPoll?.();clearInterval(refreshTimer)
+  document.removeEventListener('visibilitychange',visible)
+})
 </script>
 <style scoped>
 .unified-search [data-unread-only][aria-pressed="true"]{color:var(--el-color-primary);background:var(--el-color-primary-light-9);border-color:currentColor;font-weight:600}

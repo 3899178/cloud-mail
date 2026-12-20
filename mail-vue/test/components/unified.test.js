@@ -16,8 +16,8 @@ const owner=vi.hoisted(()=>({store:null}))
 vi.mock('@/request/unified.js', () => api)
 vi.mock('@/layout/account/index.vue', () => ({ default: { template: '<div>Local operations</div>' } }))
 vi.mock('@/layout/aside/index.vue', () => ({ default: { template: '<div>Legacy navigation</div>' } }))
-const routing=vi.hoisted(()=>({query:{},replace:vi.fn()}))
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn(), replace: routing.replace }), useRoute: () => ({ query: routing.query, meta: {} }) }))
+const routing=vi.hoisted(()=>({query:{},push:vi.fn(),replace:vi.fn()}))
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: routing.push, replace: routing.replace }), useRoute: () => ({ query: routing.query, meta: {} }) }))
 vi.mock('@/perm/perm.js', () => ({ hasPerm: () => true }))
 vi.mock('@/store/user.js', async () => {const {reactive}=await import('vue');owner.store=reactive({user:{email:'owner@test',account:{accountId:1,email:'owner@test'}}});return {useUserStore:()=>owner.store}})
 vi.mock('@/store/setting.js', () => ({ useSettingStore: () => ({lang:'zh',settings:{}}) }))
@@ -309,6 +309,141 @@ describe('background refresh of a paginated inbox',()=>{
     return {...page(items.slice(offset,offset+50)),nextCursor:offset+50<items.length?`${prefix}:${offset+50}`:null}
   }
   function storeOnly(){setActivePinia(createPinia());session.advance();session.authenticated=true;return useUnifiedStore()}
+  async function visitDiagnosis(){
+    const pinia=createPinia()
+    session.advance()
+    session.authenticated=true
+    const visit=async component=>{
+      const view=mount(component,{attachTo:document.body,global:{plugins:[pinia]}})
+      wrappers.push(view)
+      await flushPromises()
+      return view
+    }
+    const leave=view=>{wrappers.splice(wrappers.indexOf(view),1);view.unmount()}
+    const accounts=[{...account,id:'2',address:'other@test'},account]
+    let items=rows()
+    let unavailable=false
+    api.request.mockImplementation(async(path,options)=>{
+      if(path==='/external/accounts')return {accounts}
+      if(path==='/external/accounts/1' && options.method==='DELETE'){
+        accounts.pop()
+        unavailable=true
+        return {}
+      }
+      if(unavailable)throw Object.assign(new Error(),{code:'SYNC_UNAVAILABLE'})
+      if(path==='/unified/messages')return result(items,'page',options.query)
+      if(path==='/unified/messages/mail-75'){
+        const row=items.find(i=>i.ref==='mail-75')
+        if(!row)throw Object.assign(new Error(),{code:'NOT_FOUND'})
+        return {message:{...row,text:'reading here',attachments:[{id:'att',filename:'report.txt'}]}}
+      }
+      throw Error('Unexpected request')
+    })
+    const s=useUnifiedStore(pinia)
+    s.accounts=accounts
+    s.setSearch('Test','subject')
+    const inbox=await visit(Unified)
+    await s.load({append:true});await flushPromises()
+    inbox.get('.message-list').element.scrollTop=4200
+    await inbox.get('[data-message-ref="mail-75"]').trigger('click');await flushPromises()
+    inbox.get('.message-detail').element.scrollTop=320
+    await inbox.get('.attention-banner button').trigger('click')
+    expect(routing.push).toHaveBeenCalledWith('/settings?health=attention#external-mailboxes')
+    leave(inbox)
+    routing.query={health:'attention'}
+    const settings=await visit(Binding)
+    return {s,settings,remove:()=>{items=items.filter(i=>i.ref!=='mail-75')},back:async()=>{
+      await settings.findAll('button').find(b=>b.text().includes('返回邮件')).trigger('click')
+      leave(settings)
+      routing.query={}
+      return visit(Unified)
+    }}
+  }
+  it('takes the reader directly to the affected mailbox, with no address or ref in the URL',async()=>{
+    const {settings}=await visitDiagnosis()
+    expect(settings.findAll('.summary').map(b=>b.attributes('aria-expanded'))).toEqual(['false','true'])
+    expect(document.activeElement).toBe(settings.findAll('.summary')[1].element)
+  })
+  it('returns to the second page, scroll positions and keyboard target after diagnosis',async()=>{
+    const {back,s}=await visitDiagnosis()
+    const w=await back()
+    expect(s.items).toHaveLength(100)
+    expect(s.nextCursor).toBe('page:100')
+    expect(w.get('[data-search-text]').element.value).toBe('Test')
+    expect(w.get('.message-list').element.scrollTop).toBe(4200)
+    expect(w.get('.message-detail').element.scrollTop).toBe(320)
+    expect(w.get('.message-detail').text()).toContain('reading here')
+    expect(document.activeElement).toBe(w.get('.message-detail').element)
+    await w.get('.detail-actions button').trigger('click')
+    expect(document.activeElement).toBe(w.get('[data-message-ref="mail-75"]').element)
+  })
+  it('drops the old reading position, body and download after a confirmed source deletion',async()=>{
+    const {back,remove}=await visitDiagnosis()
+    remove()
+    const w=await back()
+    expect(w.find('a[download]').exists()).toBe(false)
+    expect(w.text()).not.toContain('reading here')
+    expect(w.get('.message-detail').element.scrollTop).toBe(0)
+    expect(w.find('[data-message-ref="mail-75"]').exists()).toBe(false)
+    expect(w.find('[data-message-ref="mail-76"]').exists()).toBe(true)
+  })
+  it.each(['select','reset'])('forgets reading position on %s even with identical message refs',async action=>{
+    const {back,s}=await visitDiagnosis()
+    if(action==='reset'){session.advance();s.$reset()}else s.select('external','2')
+    const w=await back()
+    expect(s.items).toHaveLength(50)
+    expect(w.get('.message-list').element.scrollTop).toBe(0)
+    expect(w.text()).not.toContain('reading here')
+  })
+  it('rejects a mismatched detail response before offering any action on another message',async()=>{
+    const s=storeOnly()
+    api.request.mockResolvedValue({message:message('wrong')})
+    await s.open('expected')
+    expect(s.detail).toBeNull()
+    expect(s.detailError).toBe('INVALID_RESPONSE')
+  })
+  it('does not show a disconnected mailbox on return to all mail even if the next refresh fails',async()=>{
+    const {settings,back,s}=await visitDiagnosis()
+    const click=async label=>{
+      await settings.findAll('.diagnosis[aria-hidden=false] button').find(b=>b.text()===label).trigger('click')
+      await flushPromises()
+    }
+    await click('解绑');await click('确认解绑')
+    expect(s.accounts.map(a=>a.id)).toEqual(['2'])
+    const w=await back()
+    expect(w.text()).not.toContain('reading here')
+    expect(w.find('a[download]').exists()).toBe(false)
+    expect(s.items).toHaveLength(0)
+    expect(s.error).toBe('SYNC_UNAVAILABLE')
+  })
+  it('discards late detail and refresh responses on confirmed account removal but keeps unrelated mail',async()=>{
+    const s=storeOnly()
+    const other={...account,id:'2'}
+    const mixed=[message('gone'),message('local','cloud-mail'),{...message('keep'),accountId:'2'}]
+    s.accounts=[account,other];s.items=mixed
+    let finishOpen,finishList
+    api.request.mockImplementation(async path=>{
+      if(path==='/external/accounts')return {accounts:[other]}
+      if(path==='/unified/messages')return new Promise(resolve=>{finishList=resolve})
+      return new Promise(resolve=>{finishOpen=resolve})
+    })
+    const opening=s.open('gone'),list=s.load({refresh:true})
+    await s.loadAccounts()
+    finishOpen({message:mixed[0]});finishList(page(mixed))
+    await Promise.all([opening,list])
+    expect(s.detail).toBeNull()
+    expect(s.items.map(i=>i.ref)).toEqual(['local','keep'])
+    expect(s.loading).toBe(false)
+  })
+  it('retains current mail and account on a failed status update',async()=>{
+    const s=storeOnly()
+    s.accounts=[account];s.items=[message('still-here')];s.detail=s.items[0]
+    api.request.mockRejectedValue(new Error('offline'))
+    await s.loadAccounts()
+    expect(s.accountsError).toBeTruthy()
+    expect(s.detail.ref).toBe('still-here')
+    expect(s.accounts).toHaveLength(1)
+  })
   it('the actual ten-second timer retains loaded older pages',async()=>{
     vi.useFakeTimers();let phase='initial';const items=rows()
     api.request.mockImplementation(async(path,options)=>result(items,phase,options.query))

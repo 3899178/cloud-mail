@@ -15,7 +15,7 @@ const newer = (a,b) => a.receivedAt>b.receivedAt || (a.receivedAt===b.receivedAt
 export const useUnifiedStore = defineStore('unified', {
   // Never persisted: source refs, bodies, upload capabilities and credentials.
   state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, unreadOnly:false, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false, accountsObservedAt:null, accountsReceivedAt:null,
-    features:desktopFeatures(), rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
+    features:desktopFeatures(), readingPosition:null, openingAccountId:null, rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
     operation:null, operationError:'', listGeneration:0, detailGeneration:0, operationGeneration:0, accountGeneration:0 }),
   actions: {
     setSearch(text,field='all',unreadOnly=this.unreadOnly) {
@@ -29,10 +29,38 @@ export const useUnifiedStore = defineStore('unified', {
       this.selection={source,accountId}
     },
     clearMessages() {
+      this.readingPosition=null
+      this.openingAccountId=null
       this.listGeneration++; this.detailGeneration++; this.operationGeneration++
       this.items=[]; this.rangeEnd=null; this.listChanges=[]; this.detail=null; this.nextCursor=null
       this.error=''; this.detailError=''; this.operation=null; this.operationError=''; this.loading=false
       this.incomplete=false; this.resetRequired=false; this.sources={}
+    },
+    forgetAccount(id) {
+      // A confirmed unlink must take effect even if the next request fails.
+      // Never evict local mail or a different account with a similar address.
+      this.accounts=this.accounts.filter(account=>account.id!==id)
+      if(this.selection.source==='external' && this.selection.accountId===id){
+        this.select('all')
+        return
+      }
+      if(this.selection.source!=='all')return
+      const belongs=row=>row?.source==='external' && row.accountId===id
+      this.listGeneration++
+      this.loading=false
+      this.listChanges=[]
+      this.items=this.items.filter(row=>!belongs(row))
+      if(this.readingPosition?.targetId===id)this.readingPosition.targetId=null
+      if(belongs(this.detail)){
+        this.detailGeneration++; this.operationGeneration++
+        this.detail=null; this.operation=null
+        this.detailError=''; this.operationError=''
+        this.readingPosition=null
+      }
+      if(this.openingAccountId===id){
+        this.detailGeneration++
+        this.openingAccountId=null
+      }
     },
     async loadAccounts() {
       const lease=session.lease(), generation=++this.accountGeneration
@@ -47,6 +75,8 @@ export const useUnifiedStore = defineStore('unified', {
         // A poll started before a save can finish after it. Keep the newer
         // preference revision while accepting current sync status and removals.
         const previous=new Map(this.accounts.map(a=>[a.id,a.preferences]))
+        const current=new Set(data.accounts.map(a=>a.id))
+        for(const id of previous.keys())if(!current.has(id))this.forgetAccount(id)
         this.accounts=data.accounts.map(a=>{
           const saved=previous.get(a.id)
           return saved && a.preferences && saved.revision>a.preferences.revision ? {...a,preferences:saved} : a
@@ -170,12 +200,15 @@ export const useUnifiedStore = defineStore('unified', {
         this.rangeEnd={ref:row.ref,receivedAt:row.receivedAt}
       }
       const lease=session.lease(), generation=++this.detailGeneration
+      this.openingAccountId=row?.source==='external'?row.accountId:null
       this.operationGeneration++; this.operation=null; this.operationError=''; this.detail=null; this.detailError=''
       try {
         const data=await request(`/unified/messages/${encodeURIComponent(ref)}`,{signal:lease.signal})
         lease.assertCurrent(); if(generation!==this.detailGeneration)return
+        if(data.message?.ref!==ref)throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
         this.detail=data.message
       } catch(e) { if(lease.current() && generation===this.detailGeneration && !quiet(e))this.detailError=codeOf(e) }
+      finally { if(lease.current() && generation===this.detailGeneration)this.openingAccountId=null }
     },
     applyOperation(operation, context) {
       this.operationError=''
