@@ -1,4 +1,5 @@
 import { session } from '@/auth/session.js';
+import { loginLocation } from '@/auth/login-return.mjs';
 import { isStaleSession } from '@/auth/session-core.mjs';
 import { installSessionFence } from '@/auth/http-session.mjs';
 import axios from "axios";
@@ -12,6 +13,12 @@ let http = axios.create({
 });
 
 installSessionFence(http, session);
+
+function expireSession() {
+    const current = router.currentRoute.value
+    session.reset()
+    if (current.name !== 'login') router.replace(loginLocation(current))
+}
 
 http.interceptors.request.use(config => {
     const { lang } = useSettingStore();
@@ -44,8 +51,7 @@ http.interceptors.response.use((res) => {
                     grouping: true,
                     repeatNum: -4,
                 })
-                session.reset()
-                router.replace('/login')
+                expireSession()
                 reject(data)
             } else if (data.code === 403) {
                 ElMessage({
@@ -86,8 +92,7 @@ http.interceptors.response.use((res) => {
         if (isStaleSession(error)) return Promise.reject(error);
 
         if (error.response?.status === 401 && (error.response?.data?.error?.code === 'UNAUTHORIZED' || error.config?.ownedAttachmentStream)) {
-            session.reset();
-            router.replace('/login');
+            expireSession();
         }
 
         const noMsg = error.config?.noMsg;

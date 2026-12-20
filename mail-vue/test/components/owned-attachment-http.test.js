@@ -1,7 +1,7 @@
 // @vitest-environment node
 import {describe,it,expect,vi,beforeAll,beforeEach,afterAll} from 'vitest'
 const boundary=vi.hoisted(()=>({fetch:vi.fn(),replace:vi.fn()}))
-vi.mock('@/router/index.js',()=>({default:{replace:boundary.replace}}))
+vi.mock('@/router/index.js',()=>({default:{replace:boundary.replace,currentRoute:{value:{path:'/unified',name:'unified',query:{ref:'private'}}}}}))
 vi.mock('@/i18n/index.js',()=>({default:{global:{t:key=>key}}}))
 vi.mock('@/store/setting.js',()=>({useSettingStore:()=>({lang:'en'})}))
 let downloadAttachment,session
@@ -15,6 +15,12 @@ beforeAll(async()=>{
 beforeEach(()=>{boundary.fetch.mockReset();boundary.replace.mockReset();session.advance();session.authenticated=true})
 afterAll(()=>vi.unstubAllGlobals())
 describe('owned binary HTTP consumer',()=>{
+  it('returns to the unified mailbox without propagating private attachment references after a current 401',async()=>{
+    boundary.fetch.mockResolvedValue(new Response('{"error":{"code":"UNAUTHORIZED"}}',{status:401}))
+    await expect(downloadAttachment('private','9')).rejects.toBeDefined()
+    expect(session.authenticated).toBe(false)
+    expect(boundary.replace).toHaveBeenCalledWith({name:'login',query:{resume:'unified'}})
+  })
   it('uses the same cookie/session-fenced Axios boundary and returns original streamed bytes without JSON decoding',async()=>{
     boundary.fetch.mockResolvedValue(new Response(Uint8Array.from([0,255,128,1,13,10,42]),{headers:{'Content-Type':'application/octet-stream'}}))
     const stream=await downloadAttachment('local-ref','9',{signal:new AbortController().signal}),reader=stream.getReader()
