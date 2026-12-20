@@ -49,6 +49,8 @@ The new Caddy stanza discards access logs and app/helper do not enable request/a
 
 ## Backup, rollout and rollback
 
+Run `bash deploy/check-host-swap.sh preview` on the Linux Docker host to read the configured limits and two cgroup samples. Use the actual Compose project suffix, which can differ from the website environment. The optional `--probe` argument starts and removes one short-lived, offline, read-only cat container from the installed local image, with no mail volume. Use it only when authorized. Exit 0 means matching limits on both samples. Exit 1 indicates drift, including residual swap. Treat every other error as unverified. A healthy new probe cannot clear an existing service mismatch. Recheck after host maintenance. This script never writes limits, restarts the service, or certifies capacity.
+
 On the Docker host, run `node deploy/ops.mjs check-memory /absolute/private/operator.json` using the installed service's Compose target. This read-only check requires exactly one running mail-sync container, a 335544320-byte memory limit, zero allowed swap and zero swap usage. It does not certify workload capacity. A Docker configuration printout alone cannot prove the current kernel limits.
 
 An upgrade checks the installed service before writing release.env. Both an initial install and an upgrade check the newly started container before changing Caddy. A failure after startup leaves the candidate container in place and stops promotion. Inspect the running image and data before using the rollback procedure. Do not assume the old image is serving, disable swap globally, or change the limit under load. Check host headroom and plan a controlled maintenance window before remediation.
