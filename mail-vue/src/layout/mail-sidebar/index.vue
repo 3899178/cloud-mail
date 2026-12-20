@@ -6,7 +6,7 @@
       <button title="本地邮箱" aria-label="本地邮箱" @click="expandOrLocal">✉</button>
       <button aria-label="绑定外部邮箱" title="绑定外部邮箱" @click="manage">＋</button>
       <button aria-label="原有功能菜单" title="原有功能菜单" @click="ui.asideShow=!ui.asideShow">⋯</button>
-      <button aria-label="写信" title="写信" @click="compose">✎</button>
+      <button v-if="route.name==='unified' || hasPerm('email:send')" aria-label="写信" title="写信" @click="compose">✎</button>
     </nav>
     <section data-mailbox-panel class="mailbox-panel">
       <div class="mailbox-heading"><strong>邮箱</strong><button aria-label="收起邮箱列表" @click="expanded=false">‹</button></div>
@@ -70,7 +70,7 @@ function expandOrLocal(){if(window.innerWidth<768&&!expanded.value){expanded.val
 function localInbox(){store.select('cloud-mail');expanded.value=false;router.push('/inbox')}
 function localChosen(){localInbox()}
 function manage(){expanded.value=false;router.push('/settings#external-mailboxes')}
-function compose(){if(route.name==='unified'&&store.selection.source==='external')ui.externalComposerRef?.open();else ui.writerRef?.open()}
+function compose(){ui.startCompose(route.name)}
 let timer
 function poll(){if(!document.hidden&&!store.accountsLoading)store.loadAccounts()}
 onMounted(()=>{

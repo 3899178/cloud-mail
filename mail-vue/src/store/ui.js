@@ -8,6 +8,7 @@ export const useUiStore = defineStore('ui', {
         changeNotice: 0,
         writerRef: null,
         externalComposerRef: null,
+        senderPicker: null,
         changePreview: 0,
         previewData: {},
         key: 0,
@@ -19,6 +20,11 @@ export const useUiStore = defineStore('ui', {
         }
     }),
     actions: {
+        startCompose(routeName) {
+            // Never default to a local identity during a unified view transition.
+            if (routeName === 'unified') this.senderPicker?.open()
+            else this.writerRef?.open()
+        },
         showNotice() {
             this.changeNotice ++
         },

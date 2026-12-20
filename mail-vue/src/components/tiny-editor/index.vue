@@ -13,6 +13,7 @@ import {useUiStore} from '@/store/ui.js'
 import {useSettingStore} from '@/store/setting.js'
 
 defineExpose({
+  ready: () => isInitialized.value,
   clearEditor,
   focus,
   getContent
@@ -169,6 +170,7 @@ function getContent() {
 
 
 function destroyEditor() {
+  isInitialized.value = false
   if (editor.value) {
     editor.value.destroy();
     editor.value = null;

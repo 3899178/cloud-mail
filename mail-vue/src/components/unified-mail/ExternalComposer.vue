@@ -4,9 +4,10 @@
     <p class="hint">外部草稿仅保留在本次打开的页面内存中。发送状态不确定时请检查源邮箱，不会自动重发。</p>
     <form @submit.prevent="send">
       <label>发件邮箱<select v-model="form.accountId" required :disabled="locked || !!sourceMessage || uploads.length>0" @change="error=''"><option disabled value="">请选择发件邮箱</option><option v-for="account in senderOptions" :key="account.id" :value="account.id">{{account.address}} · {{account.preferences?.alias ? account.preferences.alias+' · ' : ''}}{{store.accountsError?'状态待刷新':accountStatus(account,store.accountsObservedAt)}}</option></select></label>
+      <p v-if="fromPicker && !sender" role="alert">发件邮箱状态已变化，请刷新账号状态或重新选择发件邮箱。</p>
       <p class="hint" v-if="uploads.length">附件已绑定当前发件邮箱。如需切换，请先移除附件。</p>
       <p class="hint" v-if="kind==='reply'">{{replyHint}}</p>
-      <label>收件人<input v-model="form.to" required placeholder="多个地址以逗号分隔" :disabled="locked" /></label>
+      <label>收件人<input ref="recipient" v-model="form.to" required placeholder="多个地址以逗号分隔" :disabled="locked" /></label>
       <label>抄送<input v-model="form.cc" :disabled="locked" /></label><label>密送<input v-model="form.bcc" :disabled="locked" /></label>
       <label>主题<input v-model="form.subject" :disabled="locked" /></label>
       <label>正文<textarea v-model="form.text" rows="10" :disabled="locked"></textarea></label>
@@ -29,10 +30,10 @@
   </section></div>
 </template>
 <script setup>
-import { pinnedFirst } from './mailboxFilters.js'
+import { pinnedFirst, canChooseSender } from './mailboxFilters.js'
 import {gatewayJsonLimit} from '../../../../shared/unified-mail/index.mjs'
 import {whenVisibleAfter} from '@/components/unified-mail/visible-delay.js'
-import {computed,onBeforeUnmount,reactive,ref,markRaw,watch} from 'vue'
+import {computed,nextTick,onBeforeUnmount,reactive,ref,markRaw,watch} from 'vue'
 import {useUnifiedStore} from '@/store/unified.js'
 import {useUserStore} from '@/store/user.js'
 import {session} from '@/auth/session.js'
@@ -51,8 +52,10 @@ const recipients=value=>value.split(/[,;，；\n]/).map(s=>s.trim()).filter(Bool
 const requestId=ref('')
 const lookupAtSend=ref(false)
 const lookupByRequest=computed(()=>lookupAtSend.value && store.features.sendLookup)
-const senderOptions=computed(()=>pinnedFirst(store.accounts))
-const sender=computed(()=>store.accounts.find(a=>a.id===form.accountId))
+const fromPicker=ref(false)
+const recipient=ref(null)
+const senderOptions=computed(()=>pinnedFirst(fromPicker.value?store.accounts.filter(canChooseSender):store.accounts))
+const sender=computed(()=>fromPicker.value && store.accountsError ? null : senderOptions.value.find(a=>a.id===form.accountId))
 const replyHint=computed(()=>{
   const original=sourceMessage.value
   if(original?.replyTo==='')return 'Reply-To 不明确，请核对原邮件后手动填写收件人。'
@@ -70,10 +73,18 @@ const body=computed(()=>({
   }
 }))
 const remaining=computed(()=>gatewayJsonLimit-new TextEncoder().encode(JSON.stringify(body.value)).length)
-function open(message=null,action='send'){
+function openFrom(id){
+  if(opened.value || store.accountsError || !store.accounts.some(a=>a.id===id && canChooseSender(a)))return false
+  open(null,'send',id)
+  const revision=generation
+  nextTick(()=>{if(opened.value && revision===generation)recipient.value?.focus()})
+  return true
+}
+function open(message=null,action='send',chosenId=null){
   if(opened.value){error.value='请先关闭或发送当前外部草稿';return}
+  fromPicker.value=chosenId!==null
   requestId.value=crypto.randomUUID()
-  const selected=store.selection.source==='external'?store.selection.accountId:null
+  const selected=chosenId ?? (store.selection.source==='external'?store.selection.accountId:null)
   const accountId=message ? message.accountId : selected || (store.accounts.length===1?store.accounts[0].id:'')
   generation++;kind.value=action;sourceMessage.value=message;operation.value=null;error.value='';confirmClose.value=false
   Object.assign(form,{accountId,to:action==='reply'?replyAddress(message.replyTo??message.from):'',cc:'',bcc:'',subject:message?(action==='reply'?'Re: ':'Fwd: ')+message.subject:'',text:action==='forward'?message.text||plainBody(message.html):'',attachmentIds:action==='forward'?(message.attachments||[]).map(a=>a.id):[]})
@@ -148,7 +159,7 @@ watch(operation,op=>{
 })
 watch(()=>owner.user.email,discard,{flush:'sync'})
 onBeforeUnmount(discard)
-defineExpose({open})
+defineExpose({open,openFrom})
 </script>
 <style scoped>
 .composer-shade{position:fixed;inset:0;background:#0006;z-index:200;display:flex;align-items:center;justify-content:center}.external-composer{background:var(--el-bg-color);color:var(--el-text-color-primary);width:min(820px,calc(100vw - 40px));max-height:calc(100dvh - 40px);overflow:auto;padding:20px;border-radius:10px;box-shadow:var(--el-box-shadow)}header,.actions{display:flex;justify-content:space-between;gap:8px;align-items:center}h2{font-size:18px}form{display:grid;gap:12px}label{display:flex;gap:10px;align-items:center;flex-wrap:wrap}input:not([type=checkbox]),textarea,select{flex:1;min-width:100px;max-width:100%;padding:8px;border:1px solid var(--el-border-color);border-radius:5px;color:inherit;background:var(--el-bg-color)}textarea{width:100%}button{padding:8px 12px;background:var(--el-fill-color-light);color:inherit;border:1px solid var(--el-border-color);border-radius:5px;cursor:pointer}button:disabled{opacity:.5;cursor:default}.hint{font-size:12px;color:var(--el-text-color-secondary)}.upload-row{display:flex;gap:8px;justify-content:space-between;font-size:12px;overflow-wrap:anywhere}[role=alert]{color:var(--el-color-danger)}.discard-confirm{padding:14px;border:1px solid var(--el-color-warning);margin-top:10px}@media(max-width:767px){.external-composer{width:100%;max-height:100dvh;height:100dvh;border-radius:0;padding:15px}}
