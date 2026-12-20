@@ -17,7 +17,7 @@
       <section class="external-accounts" aria-label="外部邮箱列表">
         <div class="local-heading"><strong>外部邮箱 · {{store.accounts.length}}</strong><button @click="manage">＋ 绑定 / 管理</button></div>
         <div class="filter">
-          <input v-model="query" type="search" placeholder="查找邮箱或备注" aria-label="查找外部邮箱" />
+          <input v-model="query" type="search" :placeholder="store.features.preferences?'查找邮箱或备注':'查找邮箱或服务商'" aria-label="查找外部邮箱" />
           <button :aria-pressed="issuesOnly" :class="{selected:issuesOnly}" :disabled="!!store.accountsError" @click="issuesOnly=!issuesOnly">需处理 {{store.accountsError?'—':issues}}</button>
           <select v-if="groups.length" v-model="group" aria-label="按分组筛选外部邮箱">
             <option :value="null">全部分组</option>

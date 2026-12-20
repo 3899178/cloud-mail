@@ -97,7 +97,11 @@ export function createSyncApp({ store, gatewayKey, clock = Date.now, registry, c
     }
     if (transitioning) fail('BUSY');
   }
-  app.get('/v1/accounts', c => c.json({ accounts: store.accounts.list(c.get('ownerId')), observedAt: clock() }));
+  app.get('/v1/accounts', c => c.json({
+    accounts: store.accounts.list(c.get('ownerId')), observedAt: clock(),
+    // A pass-through gateway must not advertise these as end-to-end features.
+    syncFeatures: { unreadFilter: true, sendLookup: true, verifyReplacement: true, preferences: true }
+  }));
   app.get('/v1/accounts/:id', c => c.json({ account: store.accounts.get(c.get('ownerId'), c.req.param('id')) }));
   app.get('/v1/messages', c => {
     const limit = c.req.query('limit');

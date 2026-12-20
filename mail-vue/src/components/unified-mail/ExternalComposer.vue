@@ -23,7 +23,7 @@
       </div>
       <p v-if="error" role="alert">{{error}}</p>
       <p v-if="operation" role="status">{{operationStatus(operation)}} {{operation.errorCode}}</p>
-      <div class="actions"><button type="submit" :disabled="locked || uploading || !sender || remaining<0">发送</button><button v-if="operation && !['succeeded','failed'].includes(operation.state)" type="button" @click="checkOperation">查询原发送结果</button><button v-if="operation?.state==='failed'" type="button" @click="newAttempt">开始新的发送尝试</button></div>
+      <div class="actions"><button type="submit" :disabled="locked || uploading || !sender || remaining<0">发送</button><button v-if="operation && (operation.id || lookupByRequest) && !['succeeded','failed'].includes(operation.state)" type="button" @click="checkOperation">查询原发送结果</button><button v-if="operation?.state==='failed'" type="button" @click="newAttempt">开始新的发送尝试</button></div>
     </form>
     <div v-if="confirmClose" class="discard-confirm">{{sending || ['queued','running','uncertain'].includes(operation?.state)?'关闭不能撤回已提交的邮件。请在操作记录中核对结果，切勿重复发送。':'关闭将丢弃当前外部草稿并取消未使用的附件。'}}<button @click="discard">确认关闭</button><button @click="confirmClose=false">继续编辑</button></div>
   </section></div>
@@ -49,6 +49,8 @@ const uploading=computed(()=>uploads.value.some(u=>u.phase!=='ready'))
 const phaseLabel=phase=>({hashing:'计算完整性哈希',uploading:'上传中',ready:'附件就绪',cancelled:'已取消',error:'失败'}[phase]||phase)
 const recipients=value=>value.split(/[,;，；\n]/).map(s=>s.trim()).filter(Boolean)
 const requestId=ref('')
+const lookupAtSend=ref(false)
+const lookupByRequest=computed(()=>lookupAtSend.value && store.features.sendLookup)
 const senderOptions=computed(()=>pinnedFirst(store.accounts))
 const sender=computed(()=>store.accounts.find(a=>a.id===form.accountId))
 const replyHint=computed(()=>{
@@ -104,6 +106,7 @@ async function send(){
   if(remaining.value<0)return
   if(!body.value.message.to.length){error.value='请填写收件人';return}
   sendController=new AbortController();sending.value=true;error.value=''
+  lookupAtSend.value=store.features.sendLookup
   try{
     const data=await request('/unified/messages/send',{method:'POST',body:body.value,signal:AbortSignal.any([lease.signal,sendController.signal])})
     lease.assertCurrent();if(run!==generation)return
@@ -120,7 +123,7 @@ async function send(){
 async function checkOperation(){
   const id=operation.value?.id,run=generation
   const pending=()=>run===generation && operation.value?.id===id && !['failed','succeeded'].includes(operation.value?.state)
-  if(!operation.value || !pending())return
+  if(!operation.value || !pending() || (!id && !lookupByRequest.value))return
   const lease=session.lease()
   try{
     const path=id?'/external/operations/'+encodeURIComponent(id):

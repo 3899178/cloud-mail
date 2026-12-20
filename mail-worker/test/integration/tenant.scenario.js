@@ -113,7 +113,8 @@ it('joins invitation and cookie login to a real sync service for five isolated t
   expect((await updated.json()).data.preferences).toEqual({ ...changes, revision:1 });
   expect((await writePrefs(one.headers)).status).toBe(409);
   for (const { id, headers } of sessions) {
-    const list = (await (await request('/external/accounts', { headers })).json()).data.accounts;
+    const {accounts:list,features} = (await (await request('/external/accounts', { headers })).json()).data;
+    expect(features).toEqual({unreadFilter:true,sendLookup:true,verifyReplacement:true,preferences:true});
     const shared = list.find(a=>a.id==='shared-account');
     expect(shared.preferences.alias).toBe(id===one.id ? changes.alias : '');
     expect(shared.address).toBe('tenant-' + id + '-1@example.test');

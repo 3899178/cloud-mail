@@ -33,6 +33,59 @@ afterEach(() => { wrappers.splice(0).forEach(w => w.unmount()); vi.useRealTimers
 const message = (ref, source='external') => ({ref,source,accountId:'1',receivedAt:10,subject:'Test mail',from:'sender@test',unread:true,folder:'Archive'})
 const page = items => ({items,nextCursor:null,incomplete:false,resetRequired:false,sources:{local:'ready',external:'ready'}})
 const account = {id:'1',provider:'qq',address:'qq@test',status:'needs-auth',errorCode:'AUTH_REQUIRED'}
+const desktopFeatures={unreadFilter:true,sendLookup:true,verifyReplacement:true,preferences:true}
+
+describe('desktop release skew',()=>{
+  const active={...account,status:'active',errorCode:null}
+  it('keeps search working without offering unread filtering on a legacy gateway',async()=>{
+    api.request.mockImplementation(async path=>path==='/external/accounts'?
+      {accounts:[active],syncFeatures:desktopFeatures,features:{unreadFilter:'true'}}:page([message('legacy')]))
+    const w=render(Unified), s=useUnifiedStore()
+    await s.loadAccounts();await flushPromises()
+    expect(w.find('[data-unread-only]').exists()).toBe(false)
+    await w.get('[data-search-text]').setValue('收据')
+    await w.get('form').trigger('submit');await flushPromises()
+    expect(api.request.mock.calls.at(-1)[1].query).toEqual({source:'all',limit:50,search:'收据',searchField:'all'})
+    expect(w.text()).toContain('Test mail')
+  })
+  it('keeps a way out of unread mode on downgrade without silently changing search scope',async()=>{
+    api.request.mockImplementation(async path=>path==='/external/accounts'?{accounts:[active]}:page([message('legacy')]))
+    const w=render(Unified),s=useUnifiedStore()
+    s.features={...desktopFeatures}
+    s.setSearch('课程','subject',true)
+    await s.loadAccounts();await flushPromises()
+    expect(s.features.unreadFilter).toBe(false)
+    expect(s.unreadOnly).toBe(true)
+    await w.get('[data-unread-only]').trigger('click');await flushPromises()
+    expect(w.find('[data-unread-only]').exists()).toBe(false)
+    expect(api.request.mock.calls.at(-1)[1].query).toEqual({source:'all',limit:50,search:'课程',searchField:'subject'})
+  })
+  it('never claims a sync timestamp, preference support or safe credential swap from a raw upstream response',async()=>{
+    api.request.mockResolvedValue({accounts:[{...active,preferences:{revision:0}}],syncFeatures:desktopFeatures})
+    const w=render(Binding);await flushPromises()
+    expect(w.get('.summary').text()).toContain('已连接')
+    expect(w.get('.summary').text()).not.toContain('已同步')
+    expect(w.find('[data-organize]').exists()).toBe(false)
+    await w.get('[data-reauth="1"]').trigger('click')
+    expect(w.get('form').text()).toContain('先保存')
+    api.request.mockRejectedValueOnce({response:{data:{error:{code:'AUTH_REQUIRED'}}}})
+    await w.get('input[type=password]').setValue('test')
+    await w.get('form').trigger('submit');await flushPromises()
+    expect(w.get('[role=alert]').text()).not.toContain('未替换')
+    expect(w.get('input[type=password]').element.value).toBe('')
+  })
+  it('locks an uncertain legacy send without a misleading lookup action',async()=>{
+    api.request.mockRejectedValueOnce(new Error('lost'))
+    const w=render(Composer)
+    useUnifiedStore().accounts=[active];w.vm.open();await flushPromises()
+    await w.get('input[placeholder]').setValue('target@test')
+    await w.get('form').trigger('submit');await flushPromises()
+    expect(w.text()).not.toContain('查询原发送结果')
+    expect(w.text()).toContain('操作记录')
+    await w.get('form').trigger('submit')
+    expect(api.request).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('private mailbox organization',()=>{
   const empty={alias:'',group:'',pinned:false,revision:0}
@@ -40,7 +93,7 @@ describe('private mailbox organization',()=>{
   const original={...account,preferences:empty}
   const active={...original,status:'active',errorCode:null}
   async function edit(){
-    api.request.mockResolvedValue({accounts:[original]})
+    api.request.mockResolvedValue({accounts:[original],features:desktopFeatures})
     const w=render(Binding);await flushPromises()
     await w.get('.summary').trigger('click')
     await w.get('[data-organize="1"]').trigger('click')
@@ -110,7 +163,7 @@ describe('private mailbox organization',()=>{
   it('keeps the typed note while polling, reports a conflict and explicitly reloads newer values',async()=>{
     const w=await edit()
     await w.get('.preferences input').setValue('待处理')
-    api.request.mockResolvedValue({accounts:[{...original,preferences:campus}]})
+    api.request.mockResolvedValue({accounts:[{...original,preferences:campus}],features:desktopFeatures})
     await useUnifiedStore().loadAccounts()
     expect(w.get('.preferences input').element.value).toBe('待处理')
     api.request.mockRejectedValueOnce({code:'CONFLICT'})
@@ -155,6 +208,7 @@ describe('server-backed unified search',()=>{
     api.request.mockImplementation(async(_, {query})=>({...page([message('one')]),readState:query.readState}))
     const w=render(Unified);await flushPromises()
     const s=useUnifiedStore()
+    s.features={...desktopFeatures}
     await w.get('[data-search-text]').setValue('收据')
     await w.get('[data-mail-search]').trigger('submit');await flushPromises()
     s.nextCursor='old'
@@ -567,7 +621,7 @@ describe('external binding', () => {
     }
   })
   it('distinguishes a rejected replacement from a later sync failure and never retries the password',async()=>{
-    api.request.mockResolvedValue({accounts:[account]})
+    api.request.mockResolvedValue({accounts:[account],features:desktopFeatures})
     const w=render(Binding);await flushPromises()
     await w.get('[data-reauth="1"]').trigger('click')
     const refused={response:{data:{error:{code:'AUTH_REQUIRED'}}}}
@@ -1136,6 +1190,7 @@ describe('desktop send safeguards',()=>{
   it('checks a lost response by the original request identifier without posting twice',async()=>{
     api.request.mockRejectedValueOnce(new Error('lost')).mockResolvedValueOnce({operation:{id:'found',accountId:'1',kind:'send',state:'succeeded'}})
     const w=render(Composer)
+    useUnifiedStore().features={...desktopFeatures}
     useUnifiedStore().accounts=[active];w.vm.open();await flushPromises()
     await w.get('input[placeholder]').setValue('target@test')
     await w.get('form').trigger('submit');await flushPromises()

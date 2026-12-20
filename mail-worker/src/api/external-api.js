@@ -3,7 +3,24 @@ import { activeOwner } from '../security/session';
 import { fail } from '../../../shared/unified-mail/index.mjs';
 import { proxyJson, syncRequest, jsonBytes, parseJson, boundedBody } from '../service/sync-gateway';
 const base = '/external/accounts';
-for (const method of ['get', 'post']) app[method](base, c => proxyJson(c, '/v1/accounts'));
+app.post(base, c => proxyJson(c, '/v1/accounts'));
+app.get(base, async c => {
+  const response = await syncRequest(c, { path: '/v1/accounts' });
+  const { accounts, observedAt, syncFeatures } = parseJson(await boundedBody(response, 5 * 1024 * 1024));
+  if (!Array.isArray(accounts)) fail('SYNC_UNAVAILABLE');
+  // Only expose actions implemented on both sides of the gateway. Older
+  // gateways pass syncFeatures through unchanged, which the UI ignores.
+  const features = {
+    unreadFilter: syncFeatures?.unreadFilter === true,
+    sendLookup: syncFeatures?.sendLookup === true,
+    verifyReplacement: syncFeatures?.verifyReplacement === true,
+    preferences: syncFeatures?.preferences === true
+  };
+  c.header('Cache-Control', 'no-store');
+  const data = { accounts, observedAt };
+  if (syncFeatures) data.features = features;
+  return c.json({ code: 200, message: 'success', data });
+});
 app.get(base + '/:id', c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id'))));
 app.get(base + '/:id/requests/:requestId', c => proxyJson(c,
   '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/requests/' + encodeURIComponent(c.req.param('requestId'))));

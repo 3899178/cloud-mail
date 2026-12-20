@@ -5,11 +5,17 @@ import { parseMailSearch } from '../../../shared/unified-mail/search.mjs'
 const codeOf = e => e?.response?.data?.error?.code || e?.error?.code || e?.code || 'REQUEST_FAILED'
 const quiet = e => ['STALE_SESSION','ERR_CANCELED','AbortError'].includes(codeOf(e))
 const terminal = operation => ['succeeded','failed'].includes(operation?.state)
+const desktopFeatures = features => ({
+  unreadFilter: features?.unreadFilter === true,
+  sendLookup: features?.sendLookup === true,
+  verifyReplacement: features?.verifyReplacement === true,
+  preferences: features?.preferences === true
+})
 const newer = (a,b) => a.receivedAt>b.receivedAt || (a.receivedAt===b.receivedAt && a.ref>b.ref)
 export const useUnifiedStore = defineStore('unified', {
   // Never persisted: source refs, bodies, upload capabilities and credentials.
   state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, unreadOnly:false, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false, accountsObservedAt:null, accountsReceivedAt:null,
-    rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
+    features:desktopFeatures(), rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
     operation:null, operationError:'', listGeneration:0, detailGeneration:0, operationGeneration:0, accountGeneration:0 }),
   actions: {
     setSearch(text,field='all',unreadOnly=this.unreadOnly) {
@@ -36,6 +42,7 @@ export const useUnifiedStore = defineStore('unified', {
         lease.assertCurrent(); if(generation!==this.accountGeneration)return
         if(!Array.isArray(data.accounts))throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
         this.accountsReceivedAt=Date.now()
+        this.features=desktopFeatures(data.features)
         this.accountsObservedAt=Number.isSafeInteger(data.observedAt) && data.observedAt>0 ? data.observedAt : null
         // A poll started before a save can finish after it. Keep the newer
         // preference revision while accepting current sync status and removals.

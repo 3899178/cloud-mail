@@ -7,8 +7,8 @@
       <button data-refresh :disabled="store.loading" @click="refresh">刷新</button><button v-if="hasPerm('email:send')" @click="localCompose">本地写信</button><button :disabled="!store.accounts.length" @click="ui.externalComposerRef?.open()">外部写信</button></header>
     <form data-mail-search class="unified-search" role="search" aria-label="搜索已收录邮件" @submit.prevent="submitSearch()">
       <select data-search-field v-model="searchField" aria-label="搜索字段"><option value="all">全部内容</option><option value="subject">主题</option><option value="sender">发件人</option><option value="body">正文</option></select>
-      <input data-search-text v-model="searchText" type="search" maxlength="200" aria-label="搜索关键词" placeholder="搜索当前邮箱范围内已收录的邮件" />
-      <button ref="unreadButton" type="button" data-unread-only :aria-pressed="store.unreadOnly" @click="toggleUnread">{{store.unreadOnly?'✓ ':''}}只看未读</button>
+      <input ref="searchInput" data-search-text v-model="searchText" type="search" maxlength="200" aria-label="搜索关键词" placeholder="搜索当前邮箱范围内已收录的邮件" />
+      <button v-if="store.features.unreadFilter || store.unreadOnly" ref="unreadButton" type="button" data-unread-only :aria-pressed="store.unreadOnly" @click="toggleUnread">{{store.features.unreadFilter?(store.unreadOnly?'✓ 只看未读':'只看未读'):'取消未读筛选'}}</button>
       <button type="submit">搜索</button><button data-clear-search type="button" @click="clearSearch">清除</button>
       <small v-if="store.search.text" role="status">搜索条件 · {{store.search.text}}</small>
     </form>
@@ -97,7 +97,7 @@ const importing=ref(false),importProgress=ref(null)
 let importController,importRevision=0
 function cancelImport(notice=false){importRevision++;importController?.abort();importing.value=false;importProgress.value=null;if(notice)actionError.value='已取消读取，未打开转发 / 回复窗口。'}
 const viewLease=session.lease()
-const backButton=ref(null),unreadButton=ref(null)
+const backButton=ref(null),unreadButton=ref(null),searchInput=ref(null)
 let previousRow
 async function openMessage(event,ref){
   previousRow=event.currentTarget
@@ -108,7 +108,7 @@ async function openMessage(event,ref){
 function backToList(){
   store.detailGeneration++;store.operationGeneration++
   store.detail=null;store.operation=null;confirmTrash.value=false
-  nextTick(()=>(previousRow?.isConnected?previousRow:unreadButton.value)?.focus())
+  nextTick(()=>(previousRow?.isConnected?previousRow:unreadButton.value || searchInput.value)?.focus())
 }
 function refresh(){indexAttempts=0;cancelRetry?.();store.load({refresh:true})}
 function toggleUnread(){submitSearch(!store.unreadOnly)}

@@ -8,6 +8,7 @@
     <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
     <form ref="bindingForm" v-if="opened" class="binding-form" @submit.prevent="submit" autocomplete="off">
       <h3>{{editing?'更新授权':'绑定外部邮箱'}}</h3>
+      <p v-if="editing && form.provider!=='proton' && form.authType!=='oauth' && !store.features.verifyReplacement" class="hint">当前服务会先保存新配置，再检查收信。填写错误可能中断收信，请核对后提交。</p>
       <label>服务商<select v-model="form.provider" :disabled="busy || !!editing" @change="changeProvider"><option v-for="p in providers" :key="p[0]" :value="p[0]">{{p[1]}}</option></select></label>
       <label>邮箱地址<input v-model.trim="form.address" :disabled="busy || !!editing" type="email" required maxlength="320" /></label>
       <p v-if="form.provider==='school'" class="hint">学校邮箱请使用学校公布的 IMAP/SMTP 主机和授权方式，不猜测服务器地址。</p>
@@ -34,7 +35,7 @@
       <div class="actions"><button type="submit" :disabled="busy">{{busy?'处理中…':challenge?'继续验证':form.authType==='oauth'?'保存并前往官方授权':'保存并验证连接'}}</button><button type="button" @click="close">关闭并清除输入</button></div>
     </form>
     <div v-if="store.accounts.length" class="health-tools">
-      <input type="search" aria-label="筛选账号" v-model="query" placeholder="搜索邮箱、服务商、备注或分组" />
+      <input type="search" aria-label="筛选账号" v-model="query" :placeholder="store.features.preferences?'搜索邮箱、服务商、备注或分组':'搜索邮箱或服务商'" />
       <select v-if="groups.length" v-model="group" aria-label="按分组筛选账号">
         <option :value="null">全部分组</option>
         <option v-for="name in groups" :key="name" :value="name">{{name}}</option>
@@ -54,17 +55,18 @@
             <span class="group" v-if="account.preferences?.group">{{account.preferences.group}}</span>
           </strong>
           <span :class="{attention:!store.accountsError && needsAttention(account,store.accountsObservedAt)}">{{store.accountsError?'状态待刷新':(needsAttention(account,store.accountsObservedAt)?'⚠ ':'')+accountStatus(account,store.accountsObservedAt)}}</span>
-          <span :title="absolute(account.health?.lastSuccessAt)">完整同步 · {{lastSuccess(account,store.accountsObservedAt)}}</span>
+          <span v-if="account.health" :title="absolute(account.health.lastSuccessAt)">完整同步 · {{lastSuccess(account,store.accountsObservedAt)}}</span>
+          <span v-else>同步时间未知</span>
           <span>{{selected===account.id?'收起 ↑':'诊断 ↓'}}</span>
         </button>
         <div v-show="selected===account.id" :aria-hidden="selected!==account.id" class="diagnosis">
           <p>{{store.accountsError?'当前仅显示上次快照，请刷新状态后再操作。':diagnosis(account,store.accountsObservedAt)}}</p>
           <p v-if="account.health?.pendingMessageCount">有 {{account.health.pendingMessageCount}} 封邮件超出收录限制，仍保留在源邮箱。</p>
-          <p>上次完整同步 {{absolute(account.health?.lastSuccessAt)}} · 上次尝试 {{absolute(account.health?.lastAttemptAt)}}</p>
+          <p v-if="account.health">上次完整同步 {{absolute(account.health.lastSuccessAt)}} · 上次尝试 {{absolute(account.health.lastAttemptAt)}}</p>
           <p v-if="account.health?.nextRetryAt">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}</p>
           <p v-if="account.health?.lastFailureAt">上次失败 {{absolute(account.health.lastFailureAt)}} · 连续失败 {{account.health.failureCount}} 次</p>
           <div class="actions">
-            <button v-if="account.preferences" :data-organize="account.id" :disabled="locked(account)" @click="organize(account,$event)">备注与分组</button>
+            <button v-if="account.preferences && store.features.preferences" :data-organize="account.id" :disabled="locked(account)" @click="organize(account,$event)">备注与分组</button>
             <button :disabled="locked(account) || account.status==='paused'" :data-reauth="account.id" @click="begin(account)">重新授权 / 更新凭据</button>
             <button :disabled="locked(account) || account.status==='needs-auth'" @click="act(account,account.status==='paused'?'resume':'connect')">{{account.status==='paused'?'恢复并验证':account.health?.pendingMessageCount?'重试收录超限邮件':'连接 / 重试同步'}}</button>
             <button :disabled="locked(account) || account.status==='paused'" @click="act(account,'pause')">暂停</button>
@@ -72,7 +74,7 @@
             <span v-if="removing===account.id">保留源邮箱邮件，删除本站副本及凭据。<button :disabled="locked(account)" @click="act(account,'delete')">确认解绑</button><button @click="removing=null">取消</button></span>
           </div>
           <AccountPreferences v-if="account.preferences && organizing===account.id" :account="account" :groups="groups"
-            :offline="!!store.accountsError" @done="finishOrganizing(account,$event)" />
+            :offline="!!store.accountsError || !store.features.preferences" @done="finishOrganizing(account,$event)" />
           <p v-if="!store.accountsError && results.get(account.id)" role="status">最近操作 · {{results.get(account.id)}}</p>
         </div>
       </article>
@@ -169,6 +171,7 @@ async function submit(){
   const current=()=>lease.current()&&run===generation&&!disposed
   const check=()=>{lease.assertCurrent();if(!current())throw Object.assign(new Error(),{code:'STALE_SESSION'})}
   busy.value=true;error.value='';notice.value=''
+  const verifyReplacement=store.features.verifyReplacement
   let replacing=false, saved=false
   try{
     let account=editing.value
@@ -205,6 +208,8 @@ async function submit(){
         close()
         error.value='新配置已保存，同步结果待确认。请刷新账号状态。'
         await store.loadAccounts()
+      }else if(replacing && (!verifyReplacement || !store.features.verifyReplacement)){
+        error.value=bindingError(code)+' 新配置是否已保存尚未确认，请核对收信状态。'
       }else if(replacing && code==='AUTH_REQUIRED'){
         error.value='收信或发信登录未通过，本次未替换原配置。请核对授权码和登录用户名。'
       }else if(replacing && code==='SYNC_FAILED'){

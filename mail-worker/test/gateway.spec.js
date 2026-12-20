@@ -8,6 +8,19 @@ const ref=(accountId,id)=>encodeSourceRef({source:'cloud-mail',accountId:String(
 let token;
 beforeEach(async()=>{await fixture();token=await auth();});
 const req=(path,init={})=>app.request(origin+path,{...init,headers:{Authorization:token,...init.headers}},env);
+it('negotiates only explicitly supported desktop actions with the sync service',async()=>{
+ env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test';
+ const fields={unreadFilter:false,sendLookup:false,verifyReplacement:false,preferences:false};
+ for(const [syncFeatures,expected] of [
+   [undefined,fields],
+   [{unreadFilter:true,sendLookup:1,preferences:'true',unsafe:true},{...fields,unreadFilter:true}]
+ ]){
+   env.MAIL_SYNC={fetch:async()=>Response.json({accounts:[],syncFeatures,features:{sendLookup:true}})};
+   const result=await req('/external/accounts');
+   expect(result.headers.get('cache-control')).toBe('no-store');
+   expect((await result.json()).data).toEqual(syncFeatures ? {accounts:[],features:expected} : {accounts:[]});
+ }
+});
 it('personal pilot admits only configured server owner and cannot be spoofed by request fields',async()=>{
  const previous=env.MAIL_SYNC_ALLOWED_OWNER_IDS;
  env.MAIL_SYNC_ALLOWED_OWNER_IDS='1';env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test';

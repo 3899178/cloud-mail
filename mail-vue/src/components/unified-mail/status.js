@@ -12,6 +12,7 @@ export function accountStatus(account, observedAt) {
   if (account.health?.pendingMessageCount && ['active','connecting'].includes(account.status) ||
       account.status==='error' && account.health?.phase==='partial') return '部分收录'
   if (delayed(account, observedAt)) return account.health?.lastSuccessAt ? '同步延迟' : '检查用时较长'
+  if (account.status==='active' && !account.health) return '已连接'
   return ({pending:'等待验证',connecting:'正在连接',active:account.health?.lastSuccessAt?'已同步':'暂无同步记录',
     paused:'已暂停','needs-auth':'需要重新授权',error:'同步异常'}[account.status] || '状态未知')
 }

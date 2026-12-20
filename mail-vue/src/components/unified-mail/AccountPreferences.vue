@@ -9,6 +9,7 @@
     </label>
     <label class="pin"><input type="checkbox" v-model="draft.pinned" :disabled="busy" />置顶此邮箱</label>
     <small>备注最多 40 字，分组最多 24 字。留空可清除。只有你能在邮箱列表看到这些设置，发件地址和发件名保持不变。</small>
+    <small v-if="offline" role="status">当前无法保存。已保留输入，请刷新账号状态后再试。</small>
     <p v-if="message" role="alert">{{message}}</p>
     <div>
       <button v-if="conflict" type="button" :disabled="busy || offline" @click="reload">载入最新设置</button>
