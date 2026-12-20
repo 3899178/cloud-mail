@@ -1,5 +1,17 @@
 # Unified feed index (Task 4, operator applied)
 
+## Reader text for desktop searches
+
+Apply [0004_reader_body.sql](0004_reader_body.sql) explicitly after the original feed index. Test on a restored copy first. This migration creates a separate cache for extracted HTML text and three triggers. It does not replace the original body, alter the legacy email table or copy attachments. The extracted text is private mail data. Include the cache in access controls, capacity estimates and protected backups. The description below about an index containing no body refers only to 0001.
+
+Back up and restore-check D1, Worker, assets, SQLite and attachments before any rollout. Verify available space and provider limits. Deploy the compatible sync service first, then apply 0004 and switch the Worker and web assets. Confirm signed body search returns `bodySearch=reader-v1` from the sync service. An older service cannot confirm these semantics, so the new gateway treats those results as unavailable. During rollout keep the existing invitation and owner restrictions.
+
+Only HTML bodies need a cache entry. For each permitted account, use the unified search form with a non-sensitive test term and the body field. A request fills up to 24 local rows, targeting 256 KiB per batch with the first row allowed to exceed that target. The external database fills up to 64 rows and stops after crossing 512 KiB. A pending batch returns `BODY_INDEX_PENDING` without a cursor. The page tries again up to four times while visible. Use “继续查找” to continue a large backfill. Verify counts and stale-content invalidation with synthetic data. Never log cache text or search terms.
+
+To roll back, return to the previous compatible Worker and assets before reverting the service. Keep the latest original mail and sync state. The cache can remain during rollback. To retire it after traffic has switched, remove only the three triggers `reader_insert_v1`, `reader_update_v1`, `reader_delete_v1` and then the table `unified_reader_v1`. Reapplying the migration recreates an empty cache. Do not drop the original feed or mail tables.
+
+## Original feed index
+
 `0001_unified_feed.sql` is additive and idempotent on the existing initialized D1 schema. It does not replace a database, alter original tables, renumber IDs, contain credentials, or run automatically in Worker startup/requests. Back up the existing database before the later Task 7 rollout. Apply this exact SQL using the operator's authenticated D1 migration procedure to the intended database only. Local tests apply it solely to an isolated Miniflare database.
 
 The three auxiliary tables contain a backfill watermark/readiness flag, dirty email IDs with random generation stamps, and email ID/source ref/UTC milliseconds. No body, attachment, password or token is copied. Insert/update/delete triggers cover every SQL writer, including existing ingest, deletion, restoration and account moves. Feed reads still join authoritative email and account ownership, soft deletion and message type; the index cannot grant tenant access.

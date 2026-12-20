@@ -16,7 +16,11 @@
     <p v-if="attentionCount && !store.incomplete && !store.error && !store.accountsError" class="status-banner attention-banner" role="status">
       ⚠ {{attentionCount}} 个账号需要处理，部分邮件可能尚未收录。<button @click="showDiagnosis">查看原因</button>
     </p>
-    <p v-if="store.error" class="status-banner" role="alert">{{store.error==='FILTER_UNAVAILABLE'?'当前服务暂不支持未读筛选，请清除筛选后重试。':store.error==='LOCAL_INDEX_NOT_READY'?'本地邮件索引正在初始化，请稍候。':`读取失败：${store.error}`}}<button @click="refresh">重试</button><button @click="router.push('/inbox')">打开原收件箱</button></p>
+    <p v-if="store.error==='BODY_INDEX_PENDING'" class="status-banner" role="status">
+      正在整理邮件正文，搜索结果尚未就绪。可先按主题或发件人搜索。
+      <button @click="refresh">继续查找</button>
+    </p>
+    <p v-else-if="store.error" class="status-banner" role="alert">{{listError}}<button @click="refresh">重试</button><button @click="router.push('/inbox')">打开原收件箱</button></p>
     <p v-if="store.loading && !store.items.length" class="status-banner" role="status">正在读取邮件…</p>
     <p v-if="store.detailError && !store.detail" class="status-banner" role="alert">正文读取失败，请重新选择邮件。{{store.detailError}}</p>
     <div class="unified-columns">
@@ -165,16 +169,24 @@ watch(()=>store.detail?.ref,()=>{
   if(detailPane.value)detailPane.value.scrollTop=0
 })
 watch(()=>[store.selection.source,store.selection.accountId],()=>{indexAttempts=0;if(viewLease.current())store.load()})
+const indexing = code=>['LOCAL_INDEX_NOT_READY','BODY_INDEX_PENDING'].includes(code)
+const listError=computed(()=>{
+  if(store.error==='FILTER_UNAVAILABLE')return '当前服务暂不支持未读筛选，请清除筛选后重试。'
+  if(store.error==='LOCAL_INDEX_NOT_READY')return '本地邮件索引正在初始化，请稍候。'
+  if(store.error==='STORAGE_FULL')return '同步服务可用空间不足，暂时无法整理邮件正文。可先按主题或发件人搜索。'
+  if(store.error==='SYNC_UNAVAILABLE')return '暂时无法查询外部邮箱。请稍后重试或打开原收件箱。'
+  return `读取失败：${store.error}`
+})
 watch(()=>store.error,error=>{
   cancelRetry?.()
-  if(error==='LOCAL_INDEX_NOT_READY' && indexAttempts<4){const delay=1000*2**indexAttempts++;cancelRetry=whenVisibleAfter(delay,()=>{if(alive&&viewLease.current())store.load()})}
+  if(indexing(error) && indexAttempts<4){const delay=1000*2**indexAttempts++;cancelRetry=whenVisibleAfter(delay,()=>{if(alive&&viewLease.current())store.load()})}
 })
 watch(()=>store.operation,operation=>{
   cancelPoll?.()
   if(operation?.id && ['queued','running'].includes(operation.state) && polls++<30)cancelPoll=whenVisibleAfter(2000,()=>{if(alive&&viewLease.current()&&operation===store.operation)store.checkOperation()})
   else if(!operation||!['queued','running'].includes(operation.state))polls=0
 },{immediate:true})
-function visible(){if(!document.hidden&&viewLease.current()&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})}
+function visible(){if(!document.hidden&&viewLease.current()&&!indexing(store.error))store.load({refresh:true})}
 onMounted(()=>{
   const position=store.readingPosition
   store.readingPosition=null

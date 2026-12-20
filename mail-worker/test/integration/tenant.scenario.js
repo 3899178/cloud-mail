@@ -8,6 +8,7 @@ import worker from '../../src/index';
 import app from '../../src/hono/webs';
 import { fixture, auth, env } from '../fixture';
 import feedMigration from '../../migrations/0001_unified_feed.sql?raw';
+import readerMigration from '../../migrations/0004_reader_body.sql?raw';
 import { encodeSourceRef } from '../../../shared/unified-mail/index.mjs';
 
 const origin = 'https://mail.example.test';
@@ -32,6 +33,7 @@ function connectSyncFixture() {
 it('joins invitation and cookie login to a real sync service for five isolated tenants and 50 synthetic accounts', async () => {
   await fixture();
   await env.db.exec(feedMigration.replace(/^--.*$/gm, ''));
+  await env.db.exec(readerMigration.replace(/^--.*$/gm, ''));
   connectSyncFixture();
   await env.db.prepare("INSERT INTO reg_key(code,count,role_id,expire_time) VALUES(?,5,1,'2099-01-01 00:00:00')").bind(invite).run();
   const register = (email, code) => request('/register', { method: 'POST', body: { email, password, code } });
@@ -52,8 +54,9 @@ it('joins invitation and cookie login to a real sync service for five isolated t
     expect((await (await request('/session', { headers })).json()).data.userId).toBe(id);
     sessions.push({ id, headers });
     const alias = await env.db.prepare('SELECT account_id FROM account WHERE user_id=?').bind(id).first();
-    await env.db.prepare('INSERT INTO email(user_id,account_id,subject,text,create_time) VALUES(?,?,?,?,?)')
-      .bind(id, alias.account_id, `Local mail ${id}`, `Synthetic private body tenant-${id}`, '2026-10-27 09:00:00').run();
+    await env.db.prepare('INSERT INTO email(user_id,account_id,subject,text,content,create_time) VALUES(?,?,?,?,?,?)')
+      .bind(id, alias.account_id, `Local mail ${id}`, `Synthetic private body tenant-${id}`,
+        `<p title="attrmarker">Synthetic private body tenant-${id} 学<span>费</span>&amp;收据</p>`, '2026-10-27 09:00:00').run();
   }
   expect((await (await register('over-invite@example.test', invite)).json()).code).not.toBe(200);
   expect((await env.db.prepare('SELECT count FROM reg_key WHERE code=?').bind(invite).first()).count).toBe(0);
@@ -84,6 +87,11 @@ it('joins invitation and cookie login to a real sync service for five isolated t
     expect(feed.data.incomplete).toBe(false);
     expect(feed.data.items.map(item => item.subject).sort()).toEqual([`Local mail ${id}`, `Test mail ${id} slot 1`, `Test mail ${id} slot 2`]);
     expect((await (await request(search + other, { headers })).json()).data.items).toEqual([]);
+    const bodySearch = '/unified/messages?searchField=body&search=';
+    const visible = (await (await request(bodySearch+encodeURIComponent('学费&收据'),{headers})).json()).data;
+    expect(visible.incomplete).toBe(false);
+    expect(visible.items.map(item=>item.ref)).toEqual(feed.data.items.map(item=>item.ref));
+    expect((await (await request(bodySearch+'attrmarker',{headers})).json()).data.items).toEqual([]);
 
     await env.db.prepare('UPDATE email SET unread=1 WHERE user_id=?').bind(id).run();
     const unread = (await (await request(search + id + '&readState=unread', { headers })).json()).data;

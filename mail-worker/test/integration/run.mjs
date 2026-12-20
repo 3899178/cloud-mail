@@ -38,6 +38,7 @@ try {
       const message = {
         sourceId: 'shared-message', receivedAt: 1793100000000, subject: `Test mail ${tenant} slot ${slot}`,
         from: 'sender@example.test', text: `Synthetic private body tenant-${tenant} slot-${slot}`, unread: true,
+        html: `<p title="attrmarker">Synthetic private body tenant-${tenant} slot-${slot} 学<b>费</b>&amp;收据</p>`,
       };
       store.messages.ingest(owner, id, { folder: 'INBOX', checkpoint: { cursor: 'fixture' }, messages: [message] });
       const { ref } = store.messages.list(owner, { accountId: id }).items[0];

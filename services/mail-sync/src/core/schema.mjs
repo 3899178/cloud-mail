@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS messages (
   FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX IF NOT EXISTS message_page ON messages(owner_id,received_at DESC,ref DESC);
+CREATE TABLE IF NOT EXISTS reader_body_v1 (
+  owner_id TEXT NOT NULL, ref TEXT NOT NULL, visible TEXT NOT NULL,
+  PRIMARY KEY(owner_id,ref), FOREIGN KEY(owner_id,ref) REFERENCES messages(owner_id,ref) ON DELETE CASCADE
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS invalidate_reader_v1 AFTER UPDATE OF html_body ON messages
+BEGIN DELETE FROM reader_body_v1 WHERE owner_id=OLD.owner_id AND ref=OLD.ref; END;
 CREATE TABLE IF NOT EXISTS checkpoints (
   owner_id TEXT NOT NULL, account_id TEXT NOT NULL, folder TEXT NOT NULL, value TEXT NOT NULL,
   PRIMARY KEY(owner_id,account_id,folder),

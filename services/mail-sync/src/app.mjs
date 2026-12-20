@@ -6,6 +6,7 @@ import { mountMailRoutes } from './routes/mail.mjs';
 import { mountDeviceRoutes } from './routes/devices.mjs';
 
 const statuses = { UNAUTHORIZED: 401, NOT_FOUND: 404, CONFLICT: 409, INVALID_TRANSITION: 409, BUSY: 503, PAYLOAD_TOO_LARGE: 413, INVALID_REF: 400, INVALID_CURSOR: 400, INVALID_INPUT: 400, AUTH_REQUIRED: 401, PROVIDER_UNAVAILABLE: 503, SYNC_FAILED: 502, RATE_LIMITED: 429, RESYNC_REQUIRED: 409, INCOMPLETE_SWEEP: 409, STORAGE_FULL:507, UPLOAD_EXPIRED:410, UPLOAD_CORRUPT:400 };
+statuses.BODY_INDEX_PENDING = 503;
 async function boundedBody(request, deadline) {
   if (!request.body) return new Uint8Array();
   if (request.signal.aborted || performance.now() >= deadline) fail('BUSY');

@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, chmodSync } from 'node:fs';
+import { mkdirSync, chmodSync, statfsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { decodeCursor, decodeSourceRef, encodeCursor, encodeSourceRef, fail, identifier } from '../../../../shared/unified-mail/index.mjs';
@@ -8,7 +8,8 @@ import { schema } from './schema.mjs';
 import { choice, errorCode, integer, text, mailboxPreferences } from './validation.mjs';
 import { createAttachments } from './attachments.mjs';
 import { createReconciliation } from './reconciliation.mjs';
-import { parseReadState, parseMailSearch, mailSearchPredicate } from '../../../../shared/unified-mail/search.mjs';
+import { Parser } from 'htmlparser2';
+import { parseReadState, parseMailSearch, mailSearchPredicate, readerText, searchesBody, bodySearchVersion } from '../../../../shared/unified-mail/search.mjs';
 
 const accountQuery = `SELECT a.*, h.attempted,h.retry_at,h.succeeded,h.failed,h.failures,h.phase,
   p.alias,p.group_name,p.pinned,p.revision,
@@ -31,7 +32,7 @@ const hash = token => createHash('sha256').update(token).digest('hex');
 const validSessionHash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const DEVICE_ENROLLMENT_TTL = 5 * 60_000;
 
-export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
+export function openStore({ dbPath, dataDir, masterKey, clock = Date.now, diskSpace = statfsSync }) {
   if (typeof dbPath !== 'string' || typeof dataDir !== 'string' || typeof clock !== 'function') fail('INVALID_INPUT');
   const vault = createVault(masterKey);
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
@@ -218,6 +219,35 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       return r ? JSON.parse(r.value) : null;
     },
   };
+  // Fill legacy or newly arrived HTML lazily. No writes on the delivery path.
+  // One body at a time so LIMIT cannot turn into a batch of 2 MiB messages.
+  function prepareBodies(who, accountId) {
+    const scope = accountId === undefined ? '' : ' AND m.account_id=?';
+    const keys = all(`SELECT m.ref FROM messages m
+      LEFT JOIN reader_body_v1 b ON b.owner_id=m.owner_id AND b.ref=m.ref
+      WHERE m.owner_id=?${scope} AND m.html_body<>'' AND b.ref IS NULL LIMIT 65`,
+      who, ...(accountId === undefined ? [] : [accountId]));
+    if (!keys.length) return;
+    // Preserve the mail store's 64 MiB reserve plus a margin for the
+    // largest HTML row and its SQLite transaction. Attachments may be on
+    // a different volume, so check the actual database directory.
+    const space = diskSpace(dirname(dbPath));
+    if (space.bavail * space.bsize < 72 * 1024 * 1024) fail('STORAGE_FULL');
+    let processed = 0;
+    transaction(() => {
+      let bytes = 0;
+      for (const {ref} of keys) {
+        if (processed >= 64 || bytes >= 512 * 1024) break;
+        const row = get('SELECT html_body FROM messages WHERE owner_id=? AND ref=?', who, ref);
+        if (row?.html_body) {
+          bytes += Buffer.byteLength(row.html_body);
+          run('INSERT OR IGNORE INTO reader_body_v1 VALUES(?,?,?)', who, ref, readerText(row.html_body, Parser));
+        }
+        processed++;
+      }
+    });
+    if (processed < keys.length) fail('BODY_INDEX_PENDING');
+  }
   const messages = {
     ingest(who, id, { folder, folderKind = 'normal', checkpoint, messages: incoming, advanceCheckpoint = true }) {
       accountRow(who, id); text(folder, 1024); choice(folderKind, ['normal', 'inbox', 'archive', 'rule']);
@@ -245,7 +275,9 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
     },
     list(who, { limit = 50, cursor, accountId, search, searchField, readState } = {}) {
       owner(who); integer(limit, 1, 100);
-      const filter = mailSearchPredicate(parseMailSearch(search, searchField), { subject: ['subject'], sender: ['sender'], body: ['text_body', 'html_body'] });
+      const query = parseMailSearch(search, searchField);
+      const body = searchesBody(query);
+      const filter = mailSearchPredicate(query, { subject: ['subject'], sender: ['sender'], body: ['reader_text'] });
       const after = cursor == null ? null : decodeCursor(cursor);
       const args = [who]; let where = 'owner_id=?';
       if (accountId !== undefined) { accountRow(who, accountId); where += ' AND account_id=?'; args.push(accountId); }
@@ -253,9 +285,12 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       if (unreadOnly) where += ' AND unread=1';
       if (filter.sql) { where += ' AND ' + filter.sql; args.push(...filter.args); }
       if (after) { where += ' AND (received_at<? OR (received_at=? AND ref<?))'; args.push(after.receivedAt, after.receivedAt, after.ref); }
-      const rows = all(`SELECT ref,account_id,received_at,subject,sender,unread,folder FROM messages WHERE ${where} ORDER BY received_at DESC,ref DESC LIMIT ?`, ...args, limit + 1);
+      if (body) prepareBodies(who, accountId);
+      const table = body ? `(SELECT m.*, CASE WHEN m.html_body='' THEN m.text_body ELSE b.visible END AS reader_text
+        FROM messages m LEFT JOIN reader_body_v1 b ON b.owner_id=m.owner_id AND b.ref=m.ref)` : 'messages';
+      const rows = all(`SELECT ref,account_id,received_at,subject,sender,unread,folder FROM ${table} WHERE ${where} ORDER BY received_at DESC,ref DESC LIMIT ?`, ...args, limit + 1);
       const more = rows.length > limit; const items = rows.slice(0, limit).map(r => messageDto(r));
-      return { items, ...(unreadOnly ? { readState: 'unread' } : {}), nextCursor: more ? encodeCursor(items.at(-1)) : null };
+      return { items, ...(body ? {bodySearch:bodySearchVersion} : {}), ...(unreadOnly ? { readState: 'unread' } : {}), nextCursor: more ? encodeCursor(items.at(-1)) : null };
     },
     get(who, ref) {
       const message = messageDto(messageRow(who, ref), true);

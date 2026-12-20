@@ -98,7 +98,7 @@ export async function syncRequest(c, {
     let code = 'SYNC_UNAVAILABLE';
     try {
       const data = parseJson(await boundedBody(response, 65536));
-      if (['CONFLICT', 'NOT_FOUND', 'UNAUTHORIZED', 'INVALID_INPUT', 'INVALID_REF', 'INVALID_CURSOR', 'BUSY', 'PAYLOAD_TOO_LARGE', 'INVALID_TRANSITION', 'AUTH_REQUIRED', 'PROVIDER_UNAVAILABLE', 'SYNC_FAILED', 'RATE_LIMITED', 'RESYNC_REQUIRED', 'INCOMPLETE_SWEEP', 'STORAGE_FULL', 'UPLOAD_EXPIRED', 'UPLOAD_CORRUPT'].includes(data.error?.code)) code = data.error.code;
+      if (['BODY_INDEX_PENDING', 'CONFLICT', 'NOT_FOUND', 'UNAUTHORIZED', 'INVALID_INPUT', 'INVALID_REF', 'INVALID_CURSOR', 'BUSY', 'PAYLOAD_TOO_LARGE', 'INVALID_TRANSITION', 'AUTH_REQUIRED', 'PROVIDER_UNAVAILABLE', 'SYNC_FAILED', 'RATE_LIMITED', 'RESYNC_REQUIRED', 'INCOMPLETE_SWEEP', 'STORAGE_FULL', 'UPLOAD_EXPIRED', 'UPLOAD_CORRUPT'].includes(data.error?.code)) code = data.error.code;
     } catch {}
     fail(code);
   }

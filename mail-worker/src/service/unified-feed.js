@@ -1,7 +1,8 @@
 import { encodeSourceRef, decodeCursor, encodeCursor, fail } from '../../../shared/unified-mail/index.mjs';
 import { localDto } from './unified-local';
 import { syncRequest, boundedBody, parseJson } from './sync-gateway';
-import { parseReadState, parseMailSearch, mailSearchPredicate } from '../../../shared/unified-mail/search.mjs';
+import { Parser } from 'htmlparser2';
+import { parseReadState, parseMailSearch, mailSearchPredicate, readerText, searchesBody, bodySearchVersion } from '../../../shared/unified-mail/search.mjs';
 const BATCH = 200;
 // Auxiliary index is operator-created. No DDL or changes to legacy mail schema here.
 async function advanceIndex(db) {
@@ -49,6 +50,35 @@ async function advanceIndex(db) {
   // A final empty backfill check avoids an unnecessary retry for small mailboxes.
   await db.prepare('UPDATE unified_feed_state SET ready=1 WHERE id=1 AND NOT EXISTS(SELECT 1 FROM email WHERE email_id>watermark)').run();
 }
+// Re-read readiness in the same batch as the page. Concurrent edits invalidate
+// the generation, including deletes followed by re-use of an email ID.
+async function prepareBodies(db, scope, args) {
+  const pending = `FROM email e JOIN account a ON a.account_id=e.account_id
+    LEFT JOIN unified_reader_v1 b ON b.email_id=e.email_id
+    WHERE ${scope} AND e.content<>'' AND b.visible IS NULL`;
+  const {results} = await db.prepare(`SELECT e.email_id,b.revision,length(CAST(e.content AS BLOB)) AS bytes ${pending} LIMIT 24`).bind(...args).all();
+  const statements = [];
+  let bytes = 0;
+  for (const row of results) {
+    if (statements.length && bytes + row.bytes > 256 * 1024) break;
+    bytes += row.bytes;
+    statements.push(db.prepare(`SELECT e.email_id,b.revision,e.content ${pending} AND e.email_id=? AND b.revision IS ?`)
+      .bind(...args,row.email_id,row.revision));
+  }
+  if (statements.length) {
+    const batch = await db.batch(statements);
+    const writes = [];
+    for (const {results:[row]} of batch) {
+      if (!row) continue;
+      const visible = readerText(row.content, Parser);
+      writes.push(row.revision === null
+        ? db.prepare('INSERT OR IGNORE INTO unified_reader_v1(email_id,visible) SELECT email_id,? FROM email WHERE email_id=?').bind(visible,row.email_id)
+        : db.prepare('UPDATE unified_reader_v1 SET visible=? WHERE email_id=? AND revision=? AND visible IS NULL').bind(visible,row.email_id,row.revision));
+    }
+    if (writes.length) await db.batch(writes);
+  }
+  return db.prepare(`SELECT EXISTS(SELECT 1 ${pending}) AS pending`).bind(...args);
+}
 async function localPage(c, {
   limit,
   cursor,
@@ -62,20 +92,31 @@ async function localPage(c, {
   const filters = ['e.user_id=?', 'a.user_id=?', 'e.is_del=0', 'a.is_del=0', 'e.type=0'];
   if (unreadOnly) filters.push('e.unread=0');
   const args = [owner, owner];
-  const filter = mailSearchPredicate(search, { subject: ['e.subject'], sender: ['e.name', 'e.send_email'], body: ['e.text', 'e.content'] });
-  if (filter.sql) { filters.push(filter.sql); args.push(...filter.args); }
   if (accountId) {
     filters.push('e.account_id=?');
     args.push(accountId);
   }
+  const body = searchesBody(search);
+  const ready = body ? await prepareBodies(db,filters.join(' AND '),args) : null;
+  const filter = mailSearchPredicate(search, { subject: ['e.subject'], sender: ['e.name', 'e.send_email'], body: ['e.reader_text'] });
+  if (filter.sql) { filters.push(filter.sql); args.push(...filter.args); }
   if (cursor) {
     const cur = decodeCursor(cursor);
     filters.push('(i.received_at<? OR (i.received_at=? AND i.ref COLLATE BINARY<?))');
     args.push(cur.receivedAt, cur.receivedAt, cur.ref);
   }
   // Single D1 batch snapshot checks readiness and reads authoritative ownership/visibility together.
-  const [status, page] = await db.batch([db.prepare('SELECT ready,EXISTS(SELECT 1 FROM unified_feed_queue) AS pending FROM unified_feed_state WHERE id=1'), db.prepare('SELECT e.email_id,e.account_id,e.create_time,e.subject,e.send_email,e.unread,e.type,i.ref,i.received_at FROM unified_feed_index i JOIN email e ON e.email_id=i.email_id JOIN account a ON a.account_id=e.account_id WHERE ' + filters.join(' AND ') + ' ORDER BY i.received_at DESC,i.ref COLLATE BINARY DESC LIMIT ?').bind(...args, limit)]);
+  const table = body ? `(SELECT m.*,CASE WHEN m.content<>'' THEN b.visible ELSE m.text END AS reader_text
+    FROM email m LEFT JOIN unified_reader_v1 b ON b.email_id=m.email_id)` : 'email';
+  const [status,page,index] = await db.batch([
+    db.prepare('SELECT ready,EXISTS(SELECT 1 FROM unified_feed_queue) AS pending FROM unified_feed_state WHERE id=1'),
+    db.prepare(`SELECT e.email_id,e.account_id,e.create_time,e.subject,e.send_email,e.unread,e.type,i.ref,i.received_at
+      FROM unified_feed_index i JOIN ${table} e ON e.email_id=i.email_id JOIN account a ON a.account_id=e.account_id
+      WHERE ${filters.join(' AND ')} ORDER BY i.received_at DESC,i.ref COLLATE BINARY DESC LIMIT ?`).bind(...args,limit),
+    ...(ready ? [ready] : []),
+  ]);
   if (!status.results[0]?.ready || status.results[0].pending) fail('LOCAL_INDEX_NOT_READY');
+  if (index?.results[0]?.pending) fail('BODY_INDEX_PENDING');
   return page.results.map(localDto);
 }
 export async function unifiedFeed(c) {
@@ -111,6 +152,7 @@ export async function unifiedFeed(c) {
     }), 5 * 1024 * 1024));
     // An older sync service silently ignores unknown parameters, even on empty pages.
     if (unreadOnly && (data.readState !== 'unread' || data.items.some(row => row.unread !== true))) fail('SYNC_UNAVAILABLE');
+    if (searchesBody(search) && data.bodySearch !== bodySearchVersion) fail('SYNC_UNAVAILABLE');
     external = data.items;
     more = !!data.nextCursor;
   } catch (error) {

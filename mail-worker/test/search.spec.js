@@ -2,8 +2,9 @@ import { beforeEach,it,expect } from 'vitest';
 import app from '../src/hono/webs';
 import { fixture,auth,env } from './fixture';
 import migration from '../migrations/0001_unified_feed.sql?raw';
+import reader from '../migrations/0004_reader_body.sql?raw';
 let token;
-beforeEach(async()=>{await fixture();token=await auth();await env.db.exec(migration.replace(/^--.*$/gm,''));});
+beforeEach(async()=>{await fixture();token=await auth();await env.db.exec(migration.replace(/^--.*$/gm,''));await env.db.exec(reader.replace(/^--.*$/gm,''));});
 const req=(query='')=>app.request('https://mail.example.test/unified/messages?'+query,{headers:{Authorization:token}},env);
 async function insert(id, values={}){
  const v={user:1,account:1,subject:'ordinary',sender:'sender@test',name:'Sender',text:'plain',html:'',deleted:0,...values};
@@ -16,6 +17,60 @@ it('searches local subject, sender and text/HTML body with original visibility a
   const r=await req(new URLSearchParams({source:'cloud-mail',search:' 学费 ',searchField:field}));expect(r.status).toBe(200);expect((await r.json()).data.items).toHaveLength(count);
  }
 });
+it('matches HTML text, not markup or hidden MIME alternatives, across an existing local mailbox',async()=>{
+ const html='<head><style>.privatecode{}</style></head><p>学<strong>费</strong>&nbsp;A&amp;B</p><a href="https://privatecode.test">查看</a><!--privatecode-->';
+ await insert(1,{subject:'real hit',html,text:'alternativeonly'});
+ await insert(2,{subject:'hidden',html:'<a title="学费">next</a>'});
+ const find=async (search,searchField='body')=>{
+  const response=await req(new URLSearchParams({source:'cloud-mail',search,searchField}));
+  expect(response.status).toBe(200);
+  return (await response.json()).data.items.map(i=>i.subject);
+ };
+ expect(await find('学费')).toEqual(['real hit']);
+ expect(await find('学费 A&B')).toEqual(['real hit']);
+ expect(await find('privatecode','all')).toEqual([]);
+ expect(await find('alternativeonly')).toEqual([]);
+ expect((await env.db.prepare('SELECT content FROM email WHERE email_id=1').first()).content).toBe(html);
+ await env.db.prepare("UPDATE email SET content='<b>替换内容</b>' WHERE email_id=1").run();
+ expect(await find('学费')).toEqual([]);
+ expect(await find('替换内容')).toEqual(['real hit']);
+});
+it('backfills older HTML in batches and invalidates stale generations on updates and deletes',async()=>{
+ await env.db.exec('DROP TRIGGER reader_insert_v1;DROP TRIGGER reader_update_v1;DROP TRIGGER reader_delete_v1;DROP TABLE unified_reader_v1;');
+ for(let i=1;i<=26;i++)await insert(i,{html:'<p>报<i>名</i></p>'});
+ await insert(27,{user:2,account:2,html:'<p>报名</p>'});
+ await env.db.exec(reader.replace(/^--.*$/gm,''));
+ await env.db.exec(reader.replace(/^--.*$/gm,''));
+ const q=new URLSearchParams({source:'cloud-mail',search:'报名',searchField:'body'});
+ const initial=await req(q);
+ expect(initial.status).toBe(503);
+ expect((await initial.json()).error.code).toBe('BODY_INDEX_PENDING');
+ expect((await req('source=cloud-mail&search=ordinary&searchField=subject')).status).toBe(200);
+ const next=await req(q);
+ expect((await next.json()).data.items).toHaveLength(26);
+ const read=id=>env.db.prepare('SELECT * FROM unified_reader_v1 WHERE email_id=?').bind(id).first();
+ expect(await read(27)).toBeNull();
+ const old=await read(1);
+ await env.db.prepare("UPDATE email SET content='<p>已修改</p>' WHERE email_id=1").run();
+ await env.db.prepare("UPDATE unified_reader_v1 SET visible='stale' WHERE email_id=1 AND revision=?").bind(old.revision).run();
+ expect((await read(1)).visible).toBeNull();
+ await env.db.prepare('UPDATE email SET is_del=1 WHERE email_id=2').run();
+ expect((await read(2)).visible).toBeNull();
+ await env.db.prepare('DELETE FROM email WHERE email_id=3').run();
+ expect(await read(3)).toBeNull();
+ expect((await (await req(q)).json()).data.items).toHaveLength(23);
+});
+it('rejects unconfirmed legacy HTML search and forwards a pending external index without an empty success',async()=>{
+ env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test';
+ env.MAIL_SYNC={fetch:async()=>Response.json({items:[],nextCursor:null})};
+ const q='search=invoice&searchField=body';
+ expect((await (await req(q)).json()).data.incomplete).toBe(true);
+ expect((await req(q+'&source=external')).status).toBe(503);
+ env.MAIL_SYNC={fetch:async()=>Response.json({error:{code:'BODY_INDEX_PENDING'}},{status:503})};
+ const pending=await req(q);
+ expect(pending.status).toBe(503);
+ expect((await pending.json()).error.code).toBe('BODY_INDEX_PENDING');
+});
 it('uses literal wildcard/quote terms and rejects invalid input before a broad listing',async()=>{
  await insert(1,{subject:'10%_! receipt'});await insert(2,{subject:'10000 receipt'});
  const r=await req(new URLSearchParams({source:'cloud-mail',search:'10%_!',searchField:'subject'}));expect((await r.json()).data.items).toHaveLength(1);
@@ -25,7 +80,7 @@ it('uses literal wildcard/quote terms and rejects invalid input before a broad l
 });
 it('forwards normalized search with account scope to the signed external request',async()=>{
  env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test';let captured;
- env.MAIL_SYNC={fetch:async request=>{captured=new URL(request.url);return Response.json({items:[],nextCursor:null});}};
+ env.MAIL_SYNC={fetch:async request=>{captured=new URL(request.url);return Response.json({items:[],nextCursor:null,bodySearch:'reader-v1'});}};
  const r=await req(new URLSearchParams({source:'external',accountId:'acc-1',search:' 中文 ',searchField:'body'}));expect(r.status).toBe(200);
  expect(captured.searchParams.get('search')).toBe('中文');expect(captured.searchParams.get('searchField')).toBe('body');expect(captured.searchParams.get('accountId')).toBe('acc-1');
 });

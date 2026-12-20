@@ -3,6 +3,79 @@ import assert from 'node:assert/strict';
 import { fixture, account, ingest, mail, owner } from './helpers.mjs';
 import { createSyncApp } from '../../src/app.mjs';
 import { signGatewayAssertion } from '../../../../shared/unified-mail/index.mjs';
+import { openStore } from '../../src/core/store.mjs';
+import { DatabaseSync } from 'node:sqlite';
+
+test('resumes bounded body indexing after restart without crossing accounts or retaining an unbound copy', async t => {
+  const {store,options}=await fixture(t);
+  account(store);account(store,owner,'second');account(store,'other');
+  const rows=Array.from({length:65},(_,i)=>({...mail('batch-'+i),html:'<p>前<b>台</b></p>'}));
+  ingest(store,owner,'acc-1',rows);
+  ingest(store,owner,'second',[{...mail('other'),html:'<p>无关</p>'}]);
+  ingest(store,'other','acc-1',rows);
+  store.close();
+  const db=new DatabaseSync(options.dbPath);
+  try { db.exec('DROP TRIGGER invalidate_reader_v1; DROP TABLE reader_body_v1'); }
+  finally {db.close();}
+  const query={search:'前台',searchField:'body',accountId:'acc-1',limit:100};
+  const first=openStore(options);
+  try {
+    assert.throws(()=>first.messages.list(owner,query),{code:'BODY_INDEX_PENDING'});
+    assert.equal(first.messages.list(owner,{search:'Hello',searchField:'subject',limit:100}).items.length,66);
+  } finally {first.close();}
+  const resumed=openStore(options);
+  try {
+    const page=resumed.messages.list(owner,query);
+    assert.equal(page.bodySearch,'reader-v1');
+    assert.equal(page.items.length,65);
+    assert.equal(new Set(page.items.map(item=>item.ref)).size,65);
+    resumed.accounts.remove(owner,'acc-1');
+  } finally {resumed.close();}
+  const inspect=new DatabaseSync(options.dbPath);
+  try { assert.equal(inspect.prepare('SELECT COUNT(*) AS n FROM reader_body_v1').get().n,0); }
+  finally {inspect.close();}
+});
+
+test('a low-space backfill leaves original mail and existing searches available', async t => {
+  const { store, options } = await fixture(t);
+  account(store);
+  ingest(store);
+  store.close();
+  let free = 1;
+  const db = openStore({...options,diskSpace:()=>({bavail:free,bsize:1024*1024})});
+  try {
+    const body = () => db.messages.list(owner,{search:'body',searchField:'body'});
+    assert.throws(body,{code:'STORAGE_FULL'});
+    const original = db.messages.list(owner,{search:'hello',searchField:'subject'}).items[0];
+    assert.equal(db.messages.get(owner,original.ref).html,'<p>A body</p>');
+    free = 100;
+    assert.equal(body().items[0].ref,original.ref);
+    free = 1;
+    assert.equal(body().items[0].ref,original.ref);
+  } finally {db.close();}
+});
+
+test('body search reads the displayed HTML text before paging and leaves the original intact', async t => {
+  const { store } = await fixture(t);
+  account(store);
+  const html = '<head><style>.privatecode{}</style></head><p>学<strong>费</strong>&nbsp;A&amp;B</p><a href="https://privatecode.test">查看</a><!--privatecode-->';
+  ingest(store, owner, 'acc-1', [
+    ...Array.from({ length: 53 }, (_, i) => ({ ...mail('hidden-'+i, 4000), html:'<a title="学费">next</a>' })),
+    { ...mail('hit', 2000), text:'alternativeonly', subject:'real hit', html },
+    { ...mail('plain', 1000), text:'学费 A&B', subject:'plain hit', html:'' },
+  ]);
+  const find = (search, cursor) => store.messages.list(owner, { searchField:'body', search, cursor, limit:1 });
+  const first = find('学费');
+  assert.equal(first.items[0]?.subject, 'real hit');
+  assert.ok(first.nextCursor);
+  const last = find('学费',first.nextCursor);
+  assert.equal(last.items[0]?.subject, 'plain hit');
+  assert.equal(last.nextCursor, null);
+  assert.equal(find('学费 A&B').items[0].ref, first.items[0].ref);
+  assert.deepEqual(find('privatecode').items, []);
+  assert.deepEqual(store.messages.list(owner,{search:'alternativeonly'}).items, []);
+  assert.equal(store.messages.get(owner,first.items[0].ref).html, html);
+});
 
 test('searches subjects, senders and stored text/HTML bodies before paging, with owner/account isolation', async t => {
   const { store } = await fixture(t);
