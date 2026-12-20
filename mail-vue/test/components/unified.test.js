@@ -18,7 +18,7 @@ vi.mock('@/layout/account/index.vue', () => ({ default: { template: '<div>Local 
 vi.mock('@/layout/aside/index.vue', () => ({ default: { template: '<div>Legacy navigation</div>' } }))
 const routing=vi.hoisted(()=>({query:{},push:vi.fn(),replace:vi.fn()}))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: routing.push, replace: routing.replace }), useRoute: () => ({ query: routing.query, meta: {} }) }))
-vi.mock('@/perm/perm.js', () => ({ hasPerm: () => true }))
+vi.mock('@/perm/perm.js', () => ({ hasPerm: key => !owner.denied?.includes(key) }))
 vi.mock('@/store/user.js', async () => {const {reactive}=await import('vue');owner.store=reactive({user:{email:'owner@test',account:{accountId:1,email:'owner@test'}}});return {useUserStore:()=>owner.store}})
 vi.mock('@/store/setting.js', () => ({ useSettingStore: () => ({lang:'zh',settings:{}}) }))
 
@@ -34,6 +34,116 @@ const message = (ref, source='external') => ({ref,source,accountId:'1',receivedA
 const page = items => ({items,nextCursor:null,incomplete:false,resetRequired:false,sources:{local:'ready',external:'ready'}})
 const account = {id:'1',provider:'qq',address:'qq@test',status:'needs-auth',errorCode:'AUTH_REQUIRED'}
 const desktopFeatures={unreadFilter:true,sendLookup:true,verifyReplacement:true,preferences:true}
+
+describe('desktop sender choice',()=>{
+  afterEach(()=>{owner.denied=null})
+  beforeEach(()=>{
+    const proto=HTMLDialogElement.prototype
+    if(!proto.showModal)proto.showModal=function(){this.open=true}
+    if(!proto.close)proto.close=function(){this.open=false}
+  })
+  const mailbox={...account,status:'active',errorCode:null}
+  async function picker(){
+    api.request.mockImplementation(async path=>path==='/account/list'?[{accountId:1,email:'owner@test',name:'Local'}]:page([]))
+    const w=render(Unified),store=useUnifiedStore(),ui=useUiStore()
+    store.accounts=[mailbox,{...mailbox,id:'2',address:'two@test',preferences:{alias:'财务'}}]
+    ui.writerRef={open:vi.fn(),openFrom:vi.fn(()=>true)}
+    ui.externalComposerRef={openFrom:vi.fn(()=>true)}
+    await flushPromises()
+    await w.get('[data-new-mail]').trigger('click');await flushPromises()
+    return {w,store,ui}
+  }
+  it('requires an explicit choice and keeps equal local and external IDs distinct',async()=>{
+    const {w,ui}=await picker()
+    expect(ui.writerRef.open).not.toHaveBeenCalled()
+    expect(ui.externalComposerRef.openFrom).not.toHaveBeenCalled()
+    expect(w.get('[data-sender="local:1"]').text()).toContain('owner@test')
+    await w.get('[data-sender="external:1"]').trigger('click')
+    expect(ui.externalComposerRef.openFrom).toHaveBeenCalledWith('1')
+    expect(ui.writerRef.openFrom).not.toHaveBeenCalled()
+    expect(w.find('[data-sender-search]').exists()).toBe(false)
+    ui.startCompose('unified');await flushPromises()
+    await w.get('[data-sender="local:1"]').trigger('click')
+    expect(ui.writerRef.openFrom).toHaveBeenCalledWith(expect.objectContaining({email:'owner@test',accountId:1}))
+  })
+  it('matches aliases, removes unavailable identities and cancels without changing the mailbox',async()=>{
+    const {w,store,ui}=await picker()
+    await w.get('[data-sender-search]').setValue('财务')
+    expect(w.find('[data-sender="local:1"]').exists()).toBe(false)
+    expect(w.get('[data-sender="external:2"]').text()).toContain('two@test')
+    store.accounts[1].status='paused';await flushPromises()
+    expect(w.get('[data-sender="external:2"]').element.disabled).toBe(true)
+    store.accounts.splice(1,1);await flushPromises()
+    expect(w.find('[data-sender="external:2"]').exists()).toBe(false)
+    await w.get('[data-cancel-sender]').trigger('click')
+    expect(store.selection).toEqual({source:'all',accountId:null})
+    expect(ui.externalComposerRef.openFrom).not.toHaveBeenCalled()
+    ui.startCompose('email')
+    expect(ui.writerRef.open).toHaveBeenCalledOnce()
+  })
+  it('discards choices across session changes and will not substitute a stale sender',async()=>{
+    const {w,ui}=await picker()
+    session.advance();await flushPromises()
+    expect(w.find('[data-sender-search]').exists()).toBe(false)
+    expect(ui.writerRef.openFrom).not.toHaveBeenCalled()
+    expect(ui.externalComposerRef.openFrom).not.toHaveBeenCalled()
+  })
+  it('hides local addresses without send permission and does not query aliases',async()=>{
+    owner.denied=['email:send']
+    const {w}=await picker()
+    expect(api.request.mock.calls.some(([path])=>path==='/account/list')).toBe(false)
+    expect(w.find('[data-sender="local:1"]').exists()).toBe(false)
+    expect(w.find('[data-sender="external:2"]').exists()).toBe(true)
+  })
+  it('offers only the signed-in local address when alias enumeration is forbidden',async()=>{
+    owner.denied=['account:query']
+    const {w}=await picker()
+    expect(api.request.mock.calls.some(([path])=>path==='/account/list')).toBe(false)
+    expect(w.get('[data-sender="local:1"]').text()).toContain('owner@test')
+  })
+  it('opens the explicitly selected external address without replacing the current draft',async()=>{
+    const w=render(Composer,{attachTo:document.body}),s=useUnifiedStore()
+    s.accounts=[mailbox,{...mailbox,id:'2',address:'two@test'}]
+    s.selection={source:'external',accountId:'1'}
+    expect(w.vm.openFrom('unknown')).toBe(false)
+    expect(w.vm.openFrom('2')).toBe(true);await flushPromises()
+    expect(document.activeElement).toBe(w.get('input[placeholder]').element)
+    expect(w.get('select').element.value).toBe('2')
+    await w.get('textarea').setValue('保留我')
+    expect(w.vm.openFrom('1')).toBe(false)
+    expect(w.get('textarea').element.value).toBe('保留我')
+    expect(w.get('select').element.value).toBe('2')
+    s.accounts[1].status='paused';await flushPromises()
+    expect(w.get('button[type="submit"]').element.disabled).toBe(true)
+    expect(w.get('select').element.value).not.toBe('1')
+    expect(w.get('textarea').element.value).toBe('保留我')
+  })
+  it('pages local aliases independently and keeps external choices usable if the next page fails',async()=>{
+    const {w,ui}=await picker()
+    await w.get('[data-cancel-sender]').trigger('click')
+    const batch=Array.from({length:30},(_,i)=>({email:'alias'+i+'@test',accountId:i+1,sort:7}))
+    api.request.mockResolvedValueOnce(batch).mockRejectedValueOnce(new Error('private'))
+    ui.startCompose('unified');await flushPromises()
+    expect(api.request.mock.calls.at(-1)[1].query).toMatchObject({accountId:30,lastSort:7,size:30})
+    expect(w.get('[data-sender="local:30"]').text()).toContain('alias29@test')
+    expect(w.text()).toContain('本地地址未全部加载')
+    expect(w.text()).not.toContain('private')
+    await w.get('[data-sender="external:2"]').trigger('click')
+    expect(ui.externalComposerRef.openFrom).toHaveBeenCalledWith('2')
+  })
+  it('does not resurrect local aliases after closing and reopening the picker',async()=>{
+    const {w,ui}=await picker()
+    await w.get('[data-cancel-sender]').trigger('click')
+    let resolve
+    api.request.mockReturnValueOnce(new Promise(done=>{resolve=done})).mockResolvedValueOnce([])
+    ui.startCompose('unified');await flushPromises()
+    await w.get('[data-cancel-sender]').trigger('click')
+    ui.startCompose('unified');await flushPromises()
+    resolve([{accountId:7,email:'obsolete@test'}]);await flushPromises()
+    expect(w.find('[data-sender="local:7"]').exists()).toBe(false)
+    expect(w.find('[data-sender="external:1"]').exists()).toBe(true)
+  })
+})
 
 describe('desktop release skew',()=>{
   const active={...account,status:'active',errorCode:null}

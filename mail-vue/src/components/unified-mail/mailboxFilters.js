@@ -1,6 +1,10 @@
 import { computed, ref, watch } from 'vue'
 import { needsAttention } from './status.js'
 
+export function canChooseSender(account) {
+  return !!account?.id && !!account.address && ['active','connecting','error'].includes(account.status)
+}
+
 export function pinnedFirst(accounts) {
   return [...accounts].sort((a,b)=>Number(!!b.preferences?.pinned)-Number(!!a.preferences?.pinned))
 }

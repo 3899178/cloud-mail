@@ -132,6 +132,7 @@ import {assertLegacyPayload} from '@/utils/local-source-attachments.js'
 import {isStaleSession} from '@/auth/session-core.mjs'
 
 defineExpose({
+  openFrom,
   open,
   openReply,
   openForward,
@@ -601,6 +602,17 @@ function formatImage(content) {
   content = content || '';
   const domain = settingStore.settings.r2Domain;
   return content.replace(/{{domain}}/g, toOssDomain(domain) + '/');
+}
+
+function openFrom(account) {
+  if (!account?.email || !account.accountId || show.value || sending || pendingDraftClose?.() || !editor.value?.ready?.()) return false
+  advanceQuote()
+  form.sendEmail = account.email
+  form.accountId = account.accountId
+  form.name = account.name || ''
+  show.value = true
+  editor.value.focus()
+  return true
 }
 
 function open(keepQuote=false) {

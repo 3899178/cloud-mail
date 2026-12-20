@@ -4,7 +4,10 @@
       <small v-if="store.items.length" class="result-count">
         已加载 {{store.items.length}} 封<span v-if="completeList"> · 未读 {{unreadCount}}</span>
       </small>
-      <button data-refresh :disabled="store.loading" @click="refresh">刷新</button><button v-if="hasPerm('email:send')" @click="localCompose">本地写信</button><button :disabled="!store.accounts.length" @click="ui.externalComposerRef?.open()">外部写信</button></header>
+      <button data-refresh :disabled="store.loading" @click="refresh">刷新</button>
+      <button data-new-mail type="button" :disabled="importing" @click="ui.startCompose('unified')">写信</button>
+    </header>
+    <SenderPicker ref="picker" :busy="importing" />
     <form data-mail-search class="unified-search" role="search" aria-label="搜索已收录邮件" @submit.prevent="submitSearch()">
       <select data-search-field v-model="searchField" aria-label="搜索字段"><option value="all">全部内容</option><option value="subject">主题</option><option value="sender">发件人</option><option value="body">正文</option></select>
       <input ref="searchInput" data-search-text v-model="searchText" type="search" maxlength="200" aria-label="搜索关键词" placeholder="搜索当前邮箱范围内已收录的邮件" />
@@ -62,6 +65,7 @@ import {attachmentUrl} from '@/request/unified.js'
 import {hasPerm} from '@/perm/perm.js'
 import {openLocalComposer} from '@/utils/local-compose.js'
 import SafeBody from '@/components/unified-mail/SafeBody.vue'
+import SenderPicker from '@/components/unified-mail/SenderPicker.vue'
 import {accountColor,needsAttention,accountStatus,operationStatus,safeCode,stale} from '@/components/unified-mail/status.js'
 const store=useUnifiedStore(),ui=useUiStore(),router=useRouter(),confirmTrash=ref(false),actionError=ref('')
 const searchText=ref(store.search.text),searchField=ref(store.search.field)
@@ -148,7 +152,7 @@ function submitSearch(unreadOnly=store.unreadOnly){
   catch{store.error='INVALID_INPUT'}
 }
 function clearSearch(){searchText.value='';searchField.value='all';submitSearch(false)}
-function localCompose(){ui.writerRef?.open()}
+const picker=ref(null)
 async function compose(kind){
   cancelImport()
   actionError.value='';const detail=store.detail,lease=session.lease()
@@ -176,6 +180,7 @@ watch(()=>store.operation,operation=>{
 },{immediate:true})
 function visible(){if(!document.hidden&&viewLease.current()&&store.error!=='LOCAL_INDEX_NOT_READY')store.load({refresh:true})}
 onMounted(()=>{
+  ui.senderPicker=picker.value
   const position=store.readingPosition
   store.readingPosition=null
   // Restore the cached view before the network answers. A slow refresh must
@@ -188,6 +193,7 @@ onMounted(()=>{
 // The store owns the pending write across route changes. Session changes and
 // selecting another message still invalidate its response. Stop only view timers.
 onBeforeUnmount(()=>{
+  if(ui.senderPicker===picker.value)ui.senderPicker=null
   alive=false
   cancelImport()
   if(viewLease.current()){

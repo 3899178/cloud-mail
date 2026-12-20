@@ -74,6 +74,19 @@ async function finishPicking(input, file) {
 }
 
 describe('local draft persistence during account changes', () => {
+  it('uses the chosen local identity without overwriting an open letter',async()=>{
+    expect(w.vm.openFrom({email:'alias@test',accountId:23,name:'Alias'})).toBe(true)
+    await flushPromises()
+    expect(w.get('.send-email').text()).toContain('alias@test')
+    await w.get('[data-subject]').setValue('Leave intact')
+    expect(w.vm.openFrom({email:'different@test',accountId:24})).toBe(false)
+    expect(w.get('[data-subject]').element.value).toBe('Leave intact')
+    expect(w.get('.send-email').text()).toContain('alias@test')
+    content='<p>Body</p>'
+    await w.get('[data-recipient]').setValue('recipient@test')
+    await w.get('[data-send]').trigger('click');await flushPromises()
+    expect(boundary.payloads[0]).toMatchObject({accountId:23,sendEmail:'alias@test',name:'Alias'})
+  })
   it('ignores a previous session’s save confirmation without changing the new draft editor', async () => {
     const first = draftDatabase('owned@test')
     const second = draftDatabase('new-owner@test')
