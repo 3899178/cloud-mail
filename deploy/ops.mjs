@@ -46,6 +46,21 @@ export function planRollout(config){
  return {backup,acceptance,root,caddy,candidate,candidateSha256:sha256(candidate),source:config.source,image:config.image,target:config.target};
 }
 const docker=(args,options)=>run('docker',args,options);
+// HostConfig records requested limits. The effective cgroup may differ after
+// a host restart. Read only the selected Compose service's kernel counters.
+export function checkHostMemory(target, command=docker) {
+ if (!['preview','production'].includes(target)) code('HOST_TARGET_INVALID');
+ const id=command(['ps','--no-trunc','--filter','label=com.docker.compose.project=cloud-mail-'+target,
+  '--filter','label=com.docker.compose.service=mail-sync','--format','{{.ID}}']).toString().trim();
+ if (!/^[a-f0-9]{64}$/.test(id)) code('HOST_CONTAINER_UNVERIFIED');
+ const raw=command(['exec',id,'cat','/sys/fs/cgroup/memory.max','/sys/fs/cgroup/memory.swap.max',
+  '/sys/fs/cgroup/memory.swap.current']).toString().replace(/\n$/,'').split('\n');
+ if (raw.length!==3) code('HOST_MEMORY_UNVERIFIED');
+ if (raw[0]!=='335544320') code('HOST_MEMORY_LIMIT');
+ if (raw[1]!=='0') code('HOST_SWAP_LIMIT');
+ if (raw[2]!=='0') code('HOST_SWAP_IN_USE');
+ return {memoryMax:335544320,swapMax:0,swapCurrent:0};
+}
 function compose(config,args){return docker(['compose','--project-name','cloud-mail-'+config.target,'--env-file',join(config.privateRoot,'release.env'),'-f',resolve(import.meta.dirname,'compose.yaml'),...args])}
 function withCaddyLock(path,task){
  const lock=privatePath(path)+'.cloud-mail.lock';let fd;
@@ -57,6 +72,7 @@ export function rollout(config,options={}){
 }
 function rolloutUnlocked(config,{apply=false}={}){
  const plan=planRollout(config);if(!apply)return {dryRun:true,target:plan.target,source:plan.source,image:plan.image,caddyBefore:sha256(plan.caddy),caddyAfter:plan.candidateSha256};
+ if(plan.backup.currentImage!=='absent')checkHostMemory(plan.target);
  privatePath(plan.root,{secure:true});if(!/^[a-z0-9-]+$/.test(config.caddyContainer||''))code('INVALID_CADDY_CONTAINER');
  // Runtime data is operator-provisioned with a filesystem/project quota; never
  // auto-create a storage pool, delete mail or grow a paid disk.
@@ -73,6 +89,7 @@ function rolloutUnlocked(config,{apply=false}={}){
  const previous=join(plan.root,'Caddyfile.previous');durable(previous,plan.caddy);
  durable(join(plan.root,'rollout.json'),JSON.stringify({kind:'rollout',target:plan.target,source:plan.source,image:plan.image,previousImage:plan.backup.currentImage,caddyBefore:sha256(plan.caddy),caddyAfter:plan.candidateSha256,backup:config.backup,preparedAt:new Date().toISOString()},null,2));
  compose(config,['up','-d','--no-build','--wait','mail-sync']);
+ checkHostMemory(plan.target);
  if(sha256(readFileSync(config.caddyPath))!==sha256(plan.caddy))code('CADDY_CHANGED_BEFORE_RENAME');
  const temp=config.caddyPath+'.cloud-mail-new';durable(temp,plan.candidate,lstatSync(config.caddyPath).mode&0o777);renameSync(temp,config.caddyPath);
  docker(['exec',config.caddyContainer,'caddy','reload','--config','/tmp/cloud-mail-candidate.caddy','--adapter','caddyfile']);
@@ -128,6 +145,7 @@ function rollbackUnlocked(config,{apply=false,runCommand=run,checkPrivate=privat
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{const mode=process.argv[2],config=json(process.argv[3]);let output;
   if(mode==='backup')output=captureBackup(config);
+  else if(mode==='check-memory')output=checkHostMemory(config.target);
   else if(mode==='dry-run'||mode==='rollout')output=rollout(config,{apply:mode==='rollout'&&process.argv[4]==='--apply'});
   else if(mode==='rollback')output=rollback(config,{apply:process.argv[4]==='--apply'});
   else code('UNKNOWN_OPERATOR_MODE');
