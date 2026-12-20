@@ -155,6 +155,7 @@
 <script setup>
 import { session } from "@/auth/session.js";
 import { ownerSession } from '@/auth/owner.js';
+import { afterLogin, rememberOAuthPage, takeOAuthPage } from '@/auth/login-return.mjs';
 import router from "@/router";
 import {useRoute} from "vue-router";
 import {computed, nextTick, reactive, ref} from "vue";
@@ -163,23 +164,19 @@ import {register} from "@/request/login.js";
 import {websiteConfig} from "@/request/setting.js";
 import {isEmail} from "@/utils/verify-utils.js";
 import {useSettingStore} from "@/store/setting.js";
-import {useAccountStore} from "@/store/account.js";
-import {useUserStore} from "@/store/user.js";
 import {useUiStore} from "@/store/ui.js";
 import {Icon} from "@iconify/vue";
 import {cvtR2Url} from "@/utils/convert.js";
 import {loginUserInfo} from "@/request/my.js";
-import {permsToRouter} from "@/perm/perm.js";
 import {useI18n} from "vue-i18n";
 import {oauthBindUser, oauthLinuxDoLogin, oauthGithubLogin, oauthGoogleLogin} from "@/request/ouath.js";
 import {reloadTurnstileScript} from "@/utils/turnstile-script.js";
 
 const {t} = useI18n();
-const accountStore = useAccountStore();
-const userStore = useUserStore();
 const uiStore = useUiStore();
 const settingStore = useSettingStore();
 const route = useRoute();
+let callbackPage
 const loginLoading = ref(false)
 const bindLoading = ref(false)
 const oauthLoading = ref(false);
@@ -318,6 +315,7 @@ function oauthLogin(provider) {
   const clientId = settingStore.settings[provider + 'ClientId']
   const redirectUri = encodeURIComponent(window.location.origin + '/login')
   sessionStorage.setItem('oauthProvider', provider)
+  rememberOAuthPage(sessionStorage, route.query.resume)
   const authorizeUrls = {
     linuxdo: `https://connect.linux.do/oauth2/authorize?client_id=${clientId}&redirect_uri=${redirectUri}&response_type=code&scope=openid+profile+email&state=${provider}`,
     github: `https://github.com/login/oauth/authorize?client_id=${clientId}&redirect_uri=${redirectUri}&scope=user:email&state=${provider}`,
@@ -342,6 +340,7 @@ async function oauthGetUser() {
 
   const provider = oauthProvider.value
   oauthLoading.value = true
+  callbackPage = takeOAuthPage(sessionStorage, provider)
   sessionStorage.removeItem('oauthProvider')
   window.history.replaceState({}, '', window.location.origin + window.location.pathname)
 
@@ -472,7 +471,7 @@ async function saveToken(token) {
   await session.adopt(token)
   refreshWebsiteConfig()
   await ownerSession().load(loginUserInfo);
-  await router.replace({name: 'layout'})
+  await router.replace(afterLogin(router, callbackPage ?? route.query.resume))
   uiStore.showNotice()
   oauthLoading.value = false;
   bindLoading.value = false;
@@ -504,8 +503,6 @@ function submitRegister() {
     })
     return
   }
-
-  console.log(registerForm.email)
 
   if (getEmailName(registerForm.email).length < settingStore.settings.minEmailPrefix) {
     ElMessage({

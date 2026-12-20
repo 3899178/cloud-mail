@@ -106,6 +106,7 @@
 </template>
 <script setup>
 import { session } from "@/auth/session.js";
+import { loginLocation } from '@/auth/login-return.mjs';
 import tinyEditor from '@/components/tiny-editor/index.vue'
 import {h, nextTick, onMounted, onUnmounted, reactive, ref, toRaw, computed,watch} from "vue";
 import {Icon} from "@iconify/vue";
@@ -443,8 +444,9 @@ async function sendEmail() {
       position: 'bottom-right'
     })
     if (e.code === 401) {
+      const destination = loginLocation(router.currentRoute.value)
       session.reset();
-      router.replace('/login');
+      router.replace(destination);
     }
     show.value = true
     addRecipientRecord();

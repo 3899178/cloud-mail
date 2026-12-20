@@ -1,5 +1,6 @@
 import { clearPermissionRoutes } from '@/auth/permission-routes.mjs';
 import { session } from '@/auth/session.js';
+import { afterLogin, loginLocation } from '@/auth/login-return.mjs';
 import {createRouter, createWebHistory} from 'vue-router'
 import NProgress from 'nprogress';
 import {useUiStore} from "@/store/ui.js";
@@ -114,17 +115,17 @@ router.beforeEach((to, from, next) => {
 
     const token = session.authenticated
 
-    if (!token && !to.path.startsWith('/login')) {
-        return next({name: 'login'})
+    if (!token && to.name !== 'login') {
+        return next(loginLocation(to))
     }
 
-    if (!token && to.path.startsWith('/login')) {
+    if (!token) {
         loadBackground(next)
         return
     }
 
-    if (token && to.path.startsWith('/login')) {
-        return next('/unified')
+    if (to.name === 'login') {
+        return next(afterLogin(router, to.query.resume))
     }
 
     next()
