@@ -36,13 +36,14 @@ export function createProviderRegistry({ store, oauth, adapters = {}, onChange =
       const previous = tails.get(key) || Promise.resolve(); let release;
       const gate = new Promise(resolve => { release = resolve; }); tails.set(key, gate);
       await previous;
-      idle.delete(key);
       let session;
       try {
         signal?.throwIfAborted();
+        idle.delete(key);
         session = sessions.get(key);
         if (!session || !session.usable?.()) {
           await invalidate(ownerId, account.id);
+          signal?.throwIfAborted();
           if (adapters[account.provider]) session = await adapters[account.provider]({ ownerId, account, signal });
           else {
             if (account.provider === 'proton') fail('PROVIDER_UNAVAILABLE');
@@ -52,9 +53,19 @@ export function createProviderRegistry({ store, oauth, adapters = {}, onChange =
           }
           sessions.set(key, session);
         }
+        signal?.throwIfAborted();
         session.acquire?.();
         signal?.throwIfAborted();
-      } catch (error) { release(); if (tails.get(key) === gate) tails.delete(key); throw error; }
+      } catch (error) {
+        // The transport may have finished connecting after cancellation.
+        // Keep the next waiter behind the gate until this session is released.
+        if (session && sessions.get(key) === session) {
+          await invalidate(ownerId, account.id).catch(() => {});
+        }
+        release();
+        if (tails.get(key) === gate) tails.delete(key);
+        throw error;
+      }
       const abort = () => { invalidate(ownerId, account.id).catch(() => {}); };
       signal?.addEventListener('abort', abort, { once: true }); if (signal?.aborted) abort();
       let closed = false;
