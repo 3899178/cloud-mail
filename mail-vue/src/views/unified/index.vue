@@ -29,7 +29,7 @@
     </p>
     <p v-else-if="store.error" class="status-banner" role="alert">{{listError}}<button @click="refresh">重试</button><button @click="router.push('/inbox')">打开原收件箱</button></p>
     <p v-if="store.loading && !store.items.length" class="status-banner" role="status">正在读取邮件…</p>
-    <p v-if="store.detailError && !store.detail" class="status-banner" role="alert">正文读取失败，请重新选择邮件。{{store.detailError}}</p>
+    <p v-if="store.detailError && !store.detail" class="status-banner" role="alert">{{store.detailError==='LIST_TIMEOUT'?'正文读取超时，请重新选择邮件。':'正文读取失败，请重新选择邮件。'+store.detailError}}</p>
     <div class="unified-columns">
       <section ref="listPane" class="message-list" aria-label="统一邮件列表" tabindex="-1">
         <p v-if="!store.loading && !store.error && !store.incomplete && !store.items.length && (attentionCount || store.accountsError)" class="empty">部分账号的同步状态需要核对。当前已收录范围内没有符合条件的邮件。</p>
@@ -46,7 +46,7 @@
         <button v-if="store.nextCursor && !store.resetRequired" class="load-more" :disabled="store.loading" @click="store.load({append:true})">读取更多</button>
       </section>
       <section ref="detailPane" class="message-detail" aria-label="邮件正文" tabindex="-1">
-        <p v-if="store.detailError && store.detail" role="alert">正文读取失败：{{store.detailError}}</p>
+        <p v-if="store.detailError && store.detail" role="alert">{{store.detailError==='LIST_TIMEOUT'?'正文更新超时，当前显示上次读取的内容。':'正文读取失败：'+store.detailError}}</p>
         <template v-if="store.detail">
           <div class="detail-actions"><button ref="backButton" @click="backToList">← 列表</button><button data-mark-read :disabled="operationBusy" @click="store.mutate('read',store.detail.ref,{unread:!store.detail.unread})">{{store.detail.unread?'标为已读':'标为未读'}}</button><button v-if="store.detail.source==='external' || hasPerm('email:delete')" data-trash :disabled="operationBusy" @click="confirmTrash=true">删除</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('reply')">回复</button><button v-if="store.detail.source==='external' || hasPerm('email:send')" @click="compose('forward')">转发</button></div>
           <p v-if="confirmTrash" class="status-banner">{{store.detail.source==='external'?'将移入源邮箱垃圾箱。':'按原 Cloud Mail 规则删除此邮件。'}}<button data-confirm-trash @click="trash">确认删除</button><button @click="confirmTrash=false">取消</button></p>
@@ -157,7 +157,7 @@ async function openMessage(ref){
 }
 function backToList(){
   const ref=store.detail?.ref
-  store.detailGeneration++;store.operationGeneration++
+  store.stopDetailRead();store.operationGeneration++
   store.detail=null;store.operation=null;confirmTrash.value=false
   nextTick(()=>(rowFor(ref) || unreadButton.value || searchInput.value)?.focus())
 }
@@ -187,6 +187,8 @@ watch(()=>store.detail?.ref,()=>{
 watch(()=>[store.selection.source,store.selection.accountId],()=>{indexAttempts=0;if(viewLease.current())store.load()})
 const indexing = code=>['LOCAL_INDEX_NOT_READY','BODY_INDEX_PENDING'].includes(code)
 const listError=computed(()=>{
+  if(store.error==='OFFLINE')return '浏览器已离线，联网后将重新读取邮件。'
+  if(store.error==='LIST_TIMEOUT')return store.items.length?'邮件列表刷新超时，当前显示上次读取的邮件。':'邮件列表读取超时，请稍后重试。'
   if(store.error==='ATTACHMENT_FILTER_UNAVAILABLE')return '当前服务暂不支持附件筛选，请取消附件筛选后重试。'
   if(store.error==='FILTER_UNAVAILABLE')return '当前服务暂不支持未读筛选，请清除筛选后重试。'
   if(store.error==='LOCAL_INDEX_NOT_READY')return '本地邮件索引正在初始化，请稍候。'
@@ -203,7 +205,17 @@ watch(()=>store.operation,operation=>{
   if(operation?.id && ['queued','running'].includes(operation.state) && polls++<30)cancelPoll=whenVisibleAfter(2000,()=>{if(alive&&viewLease.current()&&operation===store.operation)store.checkOperation()})
   else if(!operation||!['queued','running'].includes(operation.state))polls=0
 },{immediate:true})
-function visible(){if(!document.hidden&&viewLease.current()&&!indexing(store.error))store.load({refresh:true})}
+function offline(){
+  if(!viewLease.current())return
+  store.stopInboxRead()
+  store.stopDetailRead()
+  store.error='OFFLINE'
+}
+function visible(){
+  if(document.hidden || !viewLease.current() || indexing(store.error))return
+  if(navigator.onLine===false){offline();return}
+  store.load({refresh:true})
+}
 onMounted(()=>{
   ui.senderPicker=picker.value
   const position=store.readingPosition
@@ -211,9 +223,12 @@ onMounted(()=>{
   // Restore the cached view before the network answers. A slow refresh must
   // never steal the cursor or undo scrolling that happened after returning.
   if(position)restorePosition(position)
-  store.load({refresh:!!position})
+  if(navigator.onLine===false)offline()
+  else store.load({refresh:!!position})
   refreshTimer=setInterval(visible,10000)
   document.addEventListener('visibilitychange',visible)
+  window.addEventListener('offline',offline)
+  window.addEventListener('online',visible)
 })
 // The store owns the pending write across route changes. Session changes and
 // selecting another message still invalidate its response. Stop only view timers.
@@ -222,12 +237,12 @@ onBeforeUnmount(()=>{
   alive=false
   cancelImport()
   if(viewLease.current()){
-    store.listGeneration++;store.detailGeneration++
-    store.openingAccountId=null
-    store.loading=false
+    store.stopInboxRead();store.stopDetailRead()
   }
   cancelRetry?.();cancelPoll?.();clearInterval(refreshTimer)
   document.removeEventListener('visibilitychange',visible)
+  window.removeEventListener('offline',offline)
+  window.removeEventListener('online',visible)
 })
 </script>
 <style scoped>

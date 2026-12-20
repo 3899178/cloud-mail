@@ -346,6 +346,44 @@ describe('private mailbox organization',()=>{
 
 describe('server-backed unified search',()=>{
   function storeOnly(){setActivePinia(createPinia());session.advance();session.authenticated=true;return useUnifiedStore()}
+  it('does not open a late letter after a disconnect and allows a new explicit read',async()=>{
+    const stale=Promise.withResolvers()
+    api.request.mockResolvedValueOnce(page([message('letter')])).mockReturnValueOnce(stale.promise)
+    const w=render(Unified);await flushPromises()
+    const s=useUnifiedStore()
+    const work=s.open('letter')
+    window.dispatchEvent(new Event('offline'))
+    stale.resolve({message:{...message('letter'),text:'outdated'}})
+    await work
+    expect(s.detail).toBeNull()
+    expect(w.text()).not.toContain('outdated')
+    api.request.mockResolvedValueOnce(page([message('letter')]))
+      .mockResolvedValueOnce({message:{...message('letter'),text:'current content'}})
+    window.dispatchEvent(new Event('online'));await flushPromises()
+    await s.open('letter');await flushPromises()
+    expect(w.text()).toContain('current content')
+  })
+  it('releases a stalled detail check and still removes the stale body on a later confirmed deletion',async()=>{
+    vi.useFakeTimers()
+    api.request.mockResolvedValueOnce(page([message('letter')]))
+    const w=render(Unified);await flushPromises()
+    const s=useUnifiedStore()
+    s.detail={...message('letter'),text:'last body'}
+    const pending=Promise.withResolvers()
+    api.request.mockResolvedValueOnce(page([])).mockReturnValueOnce(pending.promise)
+    const refresh=s.load({refresh:true})
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(20001)
+    await refresh
+    expect(w.text()).toContain('正文更新超时')
+    expect(w.text()).toContain('last body')
+    expect(s.loading).toBe(false)
+    api.request.mockResolvedValueOnce(page([])).mockRejectedValueOnce({code:'NOT_FOUND'})
+    await s.load({refresh:true})
+    pending.resolve({message:message('letter')});await flushPromises()
+    expect(s.detail).toBeNull()
+    expect(w.text()).not.toContain('last body')
+  })
   it('combines unread with search and never shows old-server results as filtered',async()=>{
     api.request.mockImplementation(async(_, {query})=>({...page([message('one')]),readState:query.readState}))
     const w=render(Unified);await flushPromises()
@@ -473,6 +511,57 @@ describe('background refresh of a paginated inbox',()=>{
     return {...page(items.slice(offset,offset+50)),nextCursor:offset+50<items.length?`${prefix}:${offset+50}`:null}
   }
   function storeOnly(){setActivePinia(createPinia());session.advance();session.authenticated=true;return useUnifiedStore()}
+  it('times out a stalled second page without replacing the snapshot or hiding the open letter',async()=>{
+    vi.useFakeTimers()
+    const s=storeOnly(), items=rows(), stalled=Promise.withResolvers()
+    api.request.mockImplementation(async (_,o)=>result(items,'old',o.query))
+    await s.load();await s.load({append:true})
+    s.detail={...items[74],text:'preserved'}
+    const fresh=[{...message('new'),receivedAt:1100},...items]
+    api.request.mockResolvedValueOnce(result(fresh,'new')).mockReturnValueOnce(stalled.promise)
+    const work=s.load({refresh:true})
+    await flushPromises()
+    const signal=api.request.mock.calls.at(-1)[1].signal
+    await vi.advanceTimersByTimeAsync(20001)
+    expect(signal.aborted).toBe(true)
+    await work
+    expect(s.loading).toBe(false)
+    expect(s.error).toBe('LIST_TIMEOUT')
+    expect(s.nextCursor).toBe('old:100')
+    expect(s.items[0].ref).toBe('mail-1')
+    expect(s.detail.text).toBe('preserved')
+    api.request.mockImplementation(async (_,o)=>result(fresh,'new',o.query))
+    await s.load({refresh:true})
+    stalled.resolve(page([]));await flushPromises()
+    expect(s.items[0].ref).toBe('new')
+    expect(s.nextCursor).toBe('new:150')
+    expect(s.detail.text).toBe('preserved')
+    expect(s.error).toBe('')
+  })
+  it('reconnects the inbox once without replaying a write or accepting a pre-disconnect result',async()=>{
+    vi.useFakeTimers()
+    const pending=Promise.withResolvers(), write=Promise.withResolvers(), recovery=Promise.withResolvers()
+    api.request.mockResolvedValueOnce(page([message('seen')])).mockReturnValueOnce(pending.promise)
+      .mockReturnValueOnce(write.promise).mockReturnValueOnce(recovery.promise)
+    const w=render(Unified);await flushPromises()
+    const s=useUnifiedStore()
+    await vi.advanceTimersByTimeAsync(10000)
+    const change=s.mutate('read','seen',{unread:false})
+    window.dispatchEvent(new Event('offline'));await flushPromises()
+    expect(w.text()).toContain('浏览器已离线')
+    expect(api.request.mock.calls[1][1].signal.aborted).toBe(true)
+    expect(api.request.mock.calls[2][1].signal.aborted).toBe(false)
+    window.dispatchEvent(new Event('online'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(api.request).toHaveBeenCalledTimes(4)
+    write.resolve({operation:{state:'succeeded'}});await change
+    recovery.resolve(page([message('new'),message('seen')]));await flushPromises()
+    pending.resolve(page([]));await flushPromises()
+    expect(s.items.map(m=>m.ref)).toEqual(['new','seen'])
+    expect(s.items[1].unread).toBe(false)
+    expect(s.error).toBe('')
+    expect(api.request.mock.calls.filter(([,o])=>o.method==='POST')).toHaveLength(1)
+  })
   async function visitDiagnosis(){
     const pinia=createPinia()
     session.advance()
