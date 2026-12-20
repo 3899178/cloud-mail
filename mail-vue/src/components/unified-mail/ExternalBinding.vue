@@ -69,8 +69,8 @@
           <p>{{store.accountsError?'当前仅显示上次快照，请刷新状态后再操作。':diagnosis(account,store.accountsObservedAt)}}</p>
           <p v-if="account.health?.pendingMessageCount">有 {{account.health.pendingMessageCount}} 封邮件超出收录限制，仍保留在源邮箱。</p>
           <p v-if="account.health">上次完整同步 {{absolute(account.health.lastSuccessAt)}} · 上次尝试 {{absolute(account.health.lastAttemptAt)}}</p>
-          <p v-if="!store.accountsError && issueCategory(account,store.accountsObservedAt)==='retry'">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}，无需重复点击。</p>
-          <p v-else-if="!store.accountsError && account.status==='error' && account.health?.nextRetryAt && store.accountsObservedAt >= account.health.nextRetryAt">已到最早重试时间，尚未确认新结果。请刷新状态。</p>
+          <p v-if="!store.accountsError && retryState(account,store.accountsObservedAt)==='waiting'" class="retry-note">系统将自动重试，无需手动操作。最早自动重试时间 {{absolute(account.health.nextRetryAt)}}</p>
+          <p v-else-if="!store.accountsError && retryState(account,store.accountsObservedAt)==='due'" class="retry-note">已到最早重试时间，尚未确认新结果。请刷新状态。</p>
           <p v-if="account.health?.lastFailureAt">上次失败 {{absolute(account.health.lastFailureAt)}} · 连续失败 {{account.health.failureCount}} 次</p>
           <div class="actions">
             <button v-if="account.preferences && store.features.preferences" :data-organize="account.id" :disabled="locked(account)" @click="organize(account,$event)">备注与分组</button>
@@ -97,7 +97,7 @@ import { useUnifiedStore } from '@/store/unified.js'
 import { useUserStore } from '@/store/user.js'
 import { session } from '@/auth/session.js'
 import { request } from '@/request/unified.js'
-import { bindingError, accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale, issueCategory } from './status.js'
+import { bindingError, accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale, issueCategory, retryState } from './status.js'
 const store=useUnifiedStore()
 const owner=useUserStore()
 const opened=ref(false), editing=ref(null), challenge=ref(null), busy=ref(false), error=ref(''), notice=ref(''), removing=ref(null)
@@ -289,6 +289,8 @@ defineExpose({begin})
 .summary small{color:var(--el-text-color-secondary)}
 .summary:hover,.summary[aria-expanded=true]{background:var(--el-fill-color-light)}
 .attention{color:var(--el-color-warning-dark-2);font-weight:600}
-.diagnosis{padding:8px 18px 16px;font-size:13px;background:var(--el-fill-color-lighter)}
+.diagnosis{padding:12px 18px 16px;font-size:13px;line-height:1.65;background:var(--el-fill-color-lighter)}
+.diagnosis .actions{margin-top:10px}
+.retry-note{margin-top:6px;padding:6px 10px;border-inline-start:3px solid var(--el-color-primary);background:var(--el-color-primary-light-9)}
 @media(max-width:1200px){.summary{grid-template-columns:minmax(0,1fr) 9em}}
 </style>

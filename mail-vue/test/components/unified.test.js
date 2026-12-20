@@ -1415,6 +1415,9 @@ describe('desktop account diagnostics',()=>{
     expect(w.get('.summary').text()).toContain('等待自动重试')
     await w.get('.summary').trigger('click')
     expect(w.get('.diagnosis').text()).toContain('最早自动重试时间')
+    expect(w.get('.diagnosis').text()).toContain('邮件服务响应超时')
+    expect(w.get('.diagnosis').text()).toContain('系统将自动重试')
+    expect(w.get('.diagnosis').text()).not.toContain('请稍后重试')
     api.request.mockRejectedValue(new Error('offline'))
     await useUnifiedStore().loadAccounts()
     expect(w.find('[data-issue]').exists()).toBe(false)
@@ -1423,7 +1426,7 @@ describe('desktop account diagnostics',()=>{
     expect(w.findAll('.summary')).toHaveLength(50)
   })
   it('keeps an open diagnosis until collapse as the retry deadline passes, without assuming success',async()=>{
-    const retry={...account,status:'error',health:{nextRetryAt:observedAt+1000}}
+    const retry={...account,status:'error',errorCode:'RATE_LIMITED',health:{nextRetryAt:observedAt+1000}}
     api.request.mockResolvedValue({accounts:[retry],observedAt})
     const w=render(Binding);await flushPromises()
     await w.get('.health-tools button:last-child').trigger('click')
@@ -1434,6 +1437,9 @@ describe('desktop account diagnostics',()=>{
     expect(w.get('[data-issue="retry"]').text()).toContain('等待重试 0')
     expect(w.get('[data-issue="sync"]').text()).toContain('同步问题 1')
     expect(w.get('.diagnosis').text()).toContain('尚未确认新结果')
+    expect(w.get('.diagnosis').text()).toContain('限制了请求频率')
+    expect(w.get('.diagnosis').text()).not.toContain('请稍后再试')
+    expect(w.get('.diagnosis').text()).not.toContain('系统将自动重试')
     expect(w.get('.diagnosis').text()).toContain('收起后')
     await w.get('.summary').trigger('click')
     expect(w.find('.summary').exists()).toBe(false)
