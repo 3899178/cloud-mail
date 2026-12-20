@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createSyncApp } from '../../../services/mail-sync/src/app.mjs';
 import { encodeSourceRef } from '../../../shared/unified-mail/index.mjs';
 import { openStore } from '../../../services/mail-sync/src/core/store.mjs';
+import { localProviders } from './mail-loopback.mjs';
 
 const workerDir = fileURLToPath(new URL('../../', import.meta.url));
 const workerRequire = createRequire(import.meta.url);
@@ -17,11 +18,16 @@ const { serve } = syncRequire('@hono/node-server');
 const tempRoot = await realpath(tmpdir());
 const directory = await mkdtemp(join(tempRoot, 'cloud-mail-tenant-test-'));
 const gatewayKey = randomBytes(32);
+const masterKey = randomBytes(32);
+const open = () => openStore({
+  dbPath: join(directory, 'mail.sqlite'), dataDir: join(directory, 'attachments'), masterKey: Buffer.from(masterKey),
+});
 let store;
 let app;
 let server;
+const cleanup = [];
 try {
-  store = openStore({ dbPath: join(directory, 'mail.sqlite'), dataDir: join(directory, 'attachments'), masterKey: randomBytes(32) });
+  store = open();
   // The D1 fixture reserves owners 1 and 2. The scenario registers owners 3–7 through the real Worker.
   for (let tenant = 3; tenant <= 7; tenant++) {
     const owner = String(tenant);
@@ -39,8 +45,11 @@ try {
     }
   }
 
-  // Keep providers and scheduler offline. The actual sync API verifies signed requests and reads SQLite.
-  app = createSyncApp({ store, gatewayKey });
+  // The test advances the real scheduler one tick at a time. The loopback
+  // servers survive a service restart, just like independent mail providers.
+  const providers = await localProviders(cleanup);
+  const start = () => createSyncApp({ store, gatewayKey: Buffer.from(gatewayKey), registry: providers.registry(store) });
+  app = start();
   const accountId = 'notification-account';
   for (const owner of ['1', '2']) {
     store.accounts.create(owner, { id: accountId, provider: 'imap', address: 'device-' + owner + '@example.test' });
@@ -55,13 +64,28 @@ try {
     return ref;
   }
   deliver('1', 'before-enrollment', 4000);
-  function fixtureFetch(req) {
+  async function fixtureFetch(req) {
     if (req.method === 'POST' && new URL(req.url).pathname === '/__fixture/mixed-arrivals') {
       // Delayed delivery and a replay of the completion event for the same message.
       store.sources.complete('1', deliver('1', 'first', 1000));
       deliver('1', 'second', 2000);
       deliver('1', 'already-read', 3000, false);
       deliver('2', 'first', 1000);
+      return new Response(null, { status: 204 });
+    }
+    if (req.method === 'POST' && new URL(req.url).pathname.startsWith('/__mail/')) {
+      if (req.headers.get('x-fixture-key') !== gatewayKey.toString('hex')) return new Response(null, { status: 403 });
+      const path = new URL(req.url).pathname;
+      if (path === '/__mail/tick') {
+        await app.services.scheduler.tick();
+      } else if (path === '/__mail/restart') {
+        await app.services.close();
+        store.close();
+        store = open();
+        app = start();
+      } else {
+        return providers.control(path);
+      }
       return new Response(null, { status: 204 });
     }
     return app.fetch(req);
@@ -81,6 +105,7 @@ try {
   });
 } finally {
   gatewayKey.fill(0);
+  masterKey.fill(0);
   if (server?.listening) {
     await new Promise(resolve => {
       server.close(resolve);
@@ -89,7 +114,10 @@ try {
   }
   try {
     try { await app?.services.close(); }
-    finally { store?.close(); }
+    finally {
+      for (const close of cleanup) close();
+      store?.close();
+    }
   } finally {
     if (dirname(directory) !== tempRoot || !basename(directory).startsWith('cloud-mail-tenant-test-') || await realpath(directory) !== directory) {
       throw new Error('Unexpected fixture directory. Refusing recursive cleanup.');

@@ -144,6 +144,185 @@ it('joins invitation and cookie login to a real sync service for five isolated t
   expect((await request('/external/accounts', { headers: two.headers })).status).toBe(200);
 });
 
+async function setupMailLoopback() {
+  await fixture();
+  await env.db.exec(feedMigration.replace(/^--.*$/gm, ''));
+  connectSyncFixture();
+  async function drive(action) {
+    const response = await fetch(`http://127.0.0.1:${env.TEST_SYNC_PORT}/__mail/${action}`, {
+      method: 'POST', redirect: 'manual', headers: { 'X-Fixture-Key': env.MAIL_SYNC_GATEWAY_KEY },
+    });
+    if (action.endsWith('/inspect')) {
+      expect(response.status).toBe(200);
+      return response.json();
+    }
+    expect(response.status).toBe(204);
+  }
+  async function mailbox(id, name) {
+    const exchanged = await request('/session/exchange', {
+      method:'POST', headers:{Authorization:'Bearer ' + await auth(id)},
+    });
+    const headers = {
+      Cookie: exchanged.headers.get('Set-Cookie').split(';')[0],
+      'X-CSRF-Token': (await exchanged.json()).data.csrfToken,
+    };
+    const call = (path, method='GET', body) => request(path, {headers, method, body});
+    const data = async (path, method, body) => {
+      const response = await call(path, method, body);
+      const result = await response.json();
+      expect(result.code, path).toBe(200);
+      return result.data;
+    };
+    const control = action => drive(name+'/'+action);
+    const credentials = password => ({
+      authType:'password',password,config:{
+        imap:{host:name+'.imap.example.test',port:993,secure:true},
+        smtp:{host:name+'.smtp.example.test',port:465,secure:true},
+      },
+    });
+    const created = await call('/external/accounts','POST',{
+      address:name+'@example.test', provider:'imap', credentials:credentials('local-test-only'),
+    });
+    expect(created.status).toBe(201);
+    const {id:accountId} = (await created.json()).data.account;
+    const sync = async () => {
+      const result = await data('/external/accounts/'+accountId+'/connect','POST');
+      expect(result.account.status, result.account.errorCode).toBe('active');
+    };
+    const list = async () => (await data('/unified/messages?source=external&accountId='+accountId)).items;
+    const submit = async (requestId,kind,message,ref) => (await data('/unified/messages/send','POST',{
+      source:'external',accountId,requestId,kind,ref,message,
+    })).operation;
+    await sync();
+    expect(await list()).toEqual([]);
+    return {name,accountId,call,data,control,submit,list,sync,credentials,accountPath:'/external/accounts/'+accountId};
+  }
+  async function readIncoming(box) {
+    const {name,data,call} = box;
+    const items = await box.list();
+    expect(items.map(row=>row.subject).sort()).toEqual(['Archive','INBOX','Rules'].map(folder=>name+'-'+folder));
+    const ref = items.find(row=>row.subject===name+'-Rules').ref;
+    const path = '/unified/messages/'+ref;
+    const {message} = await data(path);
+    expect(message.text).toContain('Fixture body '+name+'-Rules');
+    const file = message.attachments[0].id;
+    const download = path+'/attachments/'+file;
+    const bytes = await call(download);
+    expect(bytes.status).toBe(200);
+    expect([...new Uint8Array(await bytes.arrayBuffer())]).toEqual([0,1,2,255]);
+    return {...box,path,download,file,ref};
+  }
+  return {drive,mailbox,readIncoming};
+}
+
+it('preserves working credentials on rejection and catches up after a provider revokes access', async () => {
+  const {drive,mailbox,readIncoming} = await setupMailLoopback();
+  const box = await mailbox(1,'charlie');
+  const status = async () => (await box.data(box.accountPath)).account;
+  const path = box.accountPath+'/credentials';
+  const original = await status();
+  const other = { Authorization:'Bearer '+await auth(2) };
+  const denied = await request(path,{method:'PUT',headers:other,body:box.credentials('local-test-only')});
+  expect(denied.status).toBe(404);
+  for (const candidate of ['invalid-test','imap-only-test']) {
+    const refusal = await box.call(path,'PUT',box.credentials(candidate));
+    expect(refusal.status).toBe(401);
+    expect((await refusal.json()).error.code).toBe('AUTH_REQUIRED');
+    expect(await status()).toEqual(original);
+  }
+  // Force a cold login. A pooled IMAP session could hide a bad replacement.
+  await drive('restart');
+  await box.control('arrive');
+  await drive('tick');
+  const before = await readIncoming(box);
+  const success = (await status()).health.lastSuccessAt;
+  expect(success).toBeGreaterThan(0);
+  await box.control('rotate');
+  await box.control('arrive-later');
+  await drive('restart');
+  await drive('tick');
+  expect(await status()).toMatchObject({
+    status:'needs-auth', errorCode:'AUTH_REQUIRED', health:{lastSuccessAt:success,phase:'failed'},
+  });
+  const failed = await box.control('inspect');
+  await drive('restart');
+  await drive('tick');
+  expect((await box.control('inspect')).connections).toBe(failed.connections);
+  expect((await readIncoming(box)).ref).toBe(before.ref);
+  const replacement = await box.data(path,'PUT',box.credentials('rotated-test-only'));
+  expect(replacement.account.status).toBe('pending');
+  await box.sync();
+  await drive('restart');
+  await drive('tick');
+  expect(await status()).toMatchObject({status:'active',health:{phase:'complete',failureCount:0}});
+  const items = await box.list();
+  expect(items.map(row=>row.subject).sort()).toEqual(['charlie-Archive','charlie-INBOX','charlie-Later','charlie-Rules']);
+  expect(items.find(row=>row.subject==='charlie-Rules').ref).toBe(before.ref);
+  expect((await box.control('inspect')).deliveries).toEqual([]);
+  expect(await box.data(box.accountPath,'DELETE')).toEqual({removed:true});
+});
+
+it('isolates two TLS inboxes across scheduled sync, pause, SMTP submission and service restart', async () => {
+  const {drive,mailbox,readIncoming} = await setupMailLoopback();
+  const [first,second] = await Promise.all([mailbox(1,'alpha'),mailbox(2,'bravo')]);
+  expect((await second.data(second.accountPath+'/pause','POST')).account.status).toBe('paused');
+  await Promise.all([first.control('arrive'),second.control('arrive')]);
+  await drive('tick');
+  const a = await readIncoming(first);
+  expect(await second.list()).toEqual([]);
+  expect((await second.data(second.accountPath+'/resume','POST')).account.status).toBe('active');
+  const b = await readIncoming(second);
+  expect((await b.call(a.path+'/read','POST',{unread:false})).status).toBe(404);
+  expect((await b.call(a.download)).status).toBe(404);
+  expect((await a.data(a.path+'/read','POST',{unread:false})).operation.state).toBe('succeeded');
+  expect((await a.control('inspect')).ruleUnread).toBe(false);
+  expect((await b.control('inspect')).ruleUnread).toBe(true);
+  await a.control('mark-unread');
+  await a.sync();
+  expect((await a.data(a.path)).message.unread).toBe(true);
+
+  const newMail={to:['recipient@example.test'],subject:'Daily',text:'Synthetic body'};
+  const jobs=await Promise.all([
+    a.submit('same-id','send',newMail),b.submit('same-id','send',newMail),
+  ]);
+  expect(jobs.map(job=>job.state)).toEqual(['succeeded','succeeded']);
+  expect(jobs[0].id).not.toBe(jobs[1].id);
+  expect((await a.submit('same-id','send',newMail)).id).toBe(jobs[0].id);
+  expect((await a.submit('reply-id','reply',{to:['sender@example.test'],text:'Thanks'},a.ref)).state).toBe('succeeded');
+  expect((await a.submit('forward-id','forward',{to:['copy@example.test'],attachmentIds:[a.file],text:'FYI'},a.ref)).state).toBe('succeeded');
+  await a.control('disconnect-after-data');
+  const uncertain = await a.submit('lost-ack','send',newMail);
+  expect(uncertain).toMatchObject({state:'uncertain',errorCode:'SEND_UNCERTAIN'});
+  await drive('restart');
+  await drive('tick');
+  expect((await readIncoming(a)).ref).toBe(a.ref);
+  const lookup='/external/accounts/'+a.accountId+'/requests/lost-ack';
+  expect((await a.data(lookup)).operation).toMatchObject({id:uncertain.id,state:'uncertain'});
+  expect((await b.call(lookup)).status).toBe(404);
+  expect((await a.submit('lost-ack','send',newMail)).id).toBe(uncertain.id);
+  const alpha=(await a.control('inspect')).deliveries;
+  expect(alpha).toHaveLength(4);
+  expect(alpha.map(mail=>mail.from)).toEqual(Array(4).fill('alpha@example.test'));
+  expect(alpha[0]).toMatchObject({to:newMail.to,subject:'Daily',files:[]});
+  expect(alpha[1]).toMatchObject({to:['sender@example.test'],subject:'Re: alpha-Rules',inReplyTo:'<alpha-Rules@example.test>'});
+  expect(alpha[2]).toMatchObject({to:['copy@example.test'],subject:'Fwd: alpha-Rules',files:[{name:'test.bin',bytes:[0,1,2,255]}]});
+  expect((await b.control('inspect')).deliveries).toEqual([{from:'bravo@example.test',to:newMail.to,subject:'Daily',files:[]}]);
+  expect((await a.data(a.path+'/trash','POST')).operation.state).toBe('succeeded');
+  await a.sync();
+  expect((await a.control('inspect')).trash).toContain('alpha-Rules');
+  expect((await a.call(a.path)).status).toBe(404);
+  expect((await a.call(a.download)).status).toBe(404);
+  expect(await a.list()).toHaveLength(2);
+  const remaining = (await a.list())[0].ref;
+  expect(await a.data(a.accountPath,'DELETE')).toEqual({removed:true});
+  expect((await a.call(a.accountPath)).status).toBe(404);
+  expect((await a.call('/unified/messages/'+remaining)).status).toBe(404);
+  expect(await b.list()).toHaveLength(3);
+  expect((await b.call(b.download)).status).toBe(200);
+  expect(await b.data(b.accountPath,'DELETE')).toEqual({removed:true});
+  expect((await b.call(b.download)).status).toBe(404);
+});
+
 it('binds Android notification access to the owner, device and web session', async () => {
   await fixture();
   connectSyncFixture();
