@@ -33,6 +33,11 @@ export function parseReadState(value = 'all') {
   return value;
 }
 
+export function parseAttachmentFilter(value = 'all') {
+  if (value !== 'all' && value !== 'with') fail('INVALID_INPUT');
+  return value;
+}
+
 export function parseMailSearch(search = '', searchField = 'all') {
   if (typeof search !== 'string' || search.length > 200 || /[\u0000-\u001f\u007f]/u.test(search) ||
       !['all', 'subject', 'sender', 'body'].includes(searchField)) fail('INVALID_INPUT');

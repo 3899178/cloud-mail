@@ -92,6 +92,33 @@ it('joins invitation and cookie login to a real sync service for five isolated t
     expect(visible.incomplete).toBe(false);
     expect(visible.items.map(item=>item.ref)).toEqual(feed.data.items.map(item=>item.ref));
     expect((await (await request(bodySearch+'attrmarker',{headers})).json()).data.items).toEqual([]);
+    const attached = search + id + '&attachments=with&readState=unread&limit=1';
+    const first = (await (await request(attached,{headers})).json()).data;
+    expect(first).toMatchObject({attachments:'with',readState:'unread',incomplete:false});
+    expect(first.nextCursor).toBeTruthy();
+    const second = (await (await request(attached+'&cursor='+encodeURIComponent(first.nextCursor),{headers})).json()).data;
+    expect(second.nextCursor).toBeNull();
+    const files = [...first.items,...second.items];
+    expect(files.map(item=>item.subject).sort()).toEqual([`Test mail ${id} slot 1`,`Test mail ${id} slot 2`]);
+    expect(files.every(item=>item.hasAttachments===true)).toBe(true);
+    expect(feed.data.items.find(item=>item.source==='cloud-mail').hasAttachments).toBe(false);
+
+    await env.db.prepare(`INSERT INTO attachments(user_id,account_id,email_id,key,filename,size)
+      SELECT user_id,account_id,email_id,'test-local','local.txt',4 FROM email WHERE user_id=?`).bind(id).run();
+    const refs = [];
+    let cursor = null;
+    for (let page = 0; page < 3; page++) {
+      const url = cursor ? attached + '&cursor=' + encodeURIComponent(cursor) : attached;
+      const result = (await (await request(url, { headers })).json()).data;
+      expect(result).toMatchObject({ attachments: 'with', readState: 'unread', incomplete: false });
+      expect(result.items).toHaveLength(1);
+      expect(result.items[0].hasAttachments).toBe(true);
+      refs.push(result.items[0].ref);
+      cursor = result.nextCursor;
+      if (page < 2) expect(cursor).toBeTruthy();
+    }
+    expect(cursor).toBeNull();
+    expect(refs).toEqual(feed.data.items.map(item => item.ref));
 
     await env.db.prepare('UPDATE email SET unread=1 WHERE user_id=?').bind(id).run();
     const unread = (await (await request(search + id + '&readState=unread', { headers })).json()).data;
@@ -122,7 +149,7 @@ it('joins invitation and cookie login to a real sync service for five isolated t
   expect((await writePrefs(one.headers)).status).toBe(409);
   for (const { id, headers } of sessions) {
     const {accounts:list,features} = (await (await request('/external/accounts', { headers })).json()).data;
-    expect(features).toEqual({unreadFilter:true,sendLookup:true,verifyReplacement:true,preferences:true});
+    expect(features).toEqual({unreadFilter:true,attachmentFilter:true,sendLookup:true,verifyReplacement:true,preferences:true});
     const shared = list.find(a=>a.id==='shared-account');
     expect(shared.preferences.alias).toBe(id===one.id ? changes.alias : '');
     expect(shared.address).toBe('tenant-' + id + '-1@example.test');

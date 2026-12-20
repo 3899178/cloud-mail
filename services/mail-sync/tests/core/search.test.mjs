@@ -6,6 +6,33 @@ import { signGatewayAssertion } from '../../../../shared/unified-mail/index.mjs'
 import { openStore } from '../../src/core/store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
+test('attachment filter is tenant scoped, combines with unread and searches before the cursor', async t => {
+  const {store}=await fixture(t);
+  account(store);account(store,'other');
+  ingest(store,owner,'acc-1',Array.from({length:55},(_,i)=>({...mail('plain'+i,3000),subject:'invoice'})));
+  const samples=['first','second','already-read','other-owner-only'].map((id,i)=>({
+    ...mail(id,2000),subject:'invoice '+id,unread:i!==2,
+  }));
+  ingest(store,owner,'acc-1',samples);
+  ingest(store,'other','acc-1',[samples[3]]);
+  const bySubject=new Map(store.messages.list(owner,{limit:100}).items.map(row=>[row.subject,row.ref]));
+  for(const i of [0,0,1,2,3])await store.attachments.put(i===3?'other':owner,bySubject.get(samples[i].subject),{
+    filename:'data.txt',contentType:'text/plain',chunks:[Buffer.from('sample')],
+  });
+  const query={attachments:'with',search:'invoice',searchField:'subject',accountId:'acc-1'};
+  const all=store.messages.list(owner,query);
+  assert.equal(all.attachments,'with');
+  assert.equal(all.items.length,3);
+  assert.ok(all.items.every(row=>row.hasAttachments===true));
+  const first=store.messages.list(owner,{...query,limit:1,readState:'unread'});
+  assert.ok(first.nextCursor);
+  const last=store.messages.list(owner,{...query,limit:1,readState:'unread',cursor:first.nextCursor});
+  assert.equal(last.nextCursor,null);
+  assert.deepEqual([...first.items,...last.items].map(r=>r.subject).sort(),['invoice first','invoice second']);
+  assert.equal(store.messages.list(owner,{limit:1}).items[0].hasAttachments,false);
+  assert.throws(()=>store.messages.list(owner,{attachments:'maybe'}),{code:'INVALID_INPUT'});
+});
+
 test('resumes bounded body indexing after restart without crossing accounts or retaining an unbound copy', async t => {
   const {store,options}=await fixture(t);
   account(store);account(store,owner,'second');account(store,'other');

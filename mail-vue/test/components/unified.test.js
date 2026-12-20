@@ -48,6 +48,38 @@ describe('desktop release skew',()=>{
     expect(api.request.mock.calls.at(-1)[1].query).toEqual({source:'all',limit:50,search:'收据',searchField:'all'})
     expect(w.text()).toContain('Test mail')
   })
+  it('combines attachments with unread and search, resets old pages, and clears both filters',async()=>{
+    api.request.mockImplementation(async(path,{query})=>({
+      ...page([{...message('sample'),hasAttachments:true}]),attachments:query.attachments,readState:query.readState,
+    }))
+    const w=render(Unified),s=useUnifiedStore()
+    await flushPromises()
+    expect(w.find('[data-attachments-only]').exists()).toBe(false)
+    s.features={...desktopFeatures,attachmentFilter:true}
+    await w.get('[data-search-text]').setValue('收据')
+    await w.get('[data-unread-only]').trigger('click');await flushPromises()
+    s.nextCursor='stale';s.detail=message('old')
+    await w.get('[data-attachments-only]').trigger('click');await flushPromises()
+    expect(api.request.mock.calls.at(-1)[1].query).toEqual({source:'all',limit:50,search:'收据',searchField:'all',readState:'unread',attachments:'with'})
+    expect(s.detail).toBeNull()
+    expect(w.get('[data-attachments-only]').attributes('aria-pressed')).toBe('true')
+    expect(w.get('[data-message-ref="sample"] [aria-label="含附件"]').exists()).toBe(true)
+    s.select('external','1');await flushPromises()
+    expect(api.request.mock.calls.at(-1)[1].query).toMatchObject({accountId:'1',attachments:'with',readState:'unread'})
+    await w.get('[data-clear-search]').trigger('click');await flushPromises()
+    expect(api.request.mock.calls.at(-1)[1].query).toEqual({source:'external',accountId:'1',limit:50})
+  })
+  it('rejects an unconfirmed attachment page and permits exiting the filter on downgrade',async()=>{
+    api.request.mockResolvedValue(page([message('legacy')]))
+    const w=render(Unified),s=useUnifiedStore();await flushPromises()
+    s.setSearch('','all',false,true);await s.load();await flushPromises()
+    expect(s.error).toBe('ATTACHMENT_FILTER_UNAVAILABLE')
+    expect(s.items).toEqual([])
+    expect(w.text()).toContain('取消附件筛选')
+    await w.get('[data-attachments-only]').trigger('click');await flushPromises()
+    expect(w.find('[data-attachments-only]').exists()).toBe(false)
+    expect(w.text()).toContain('Test mail')
+  })
   it('keeps a way out of unread mode on downgrade without silently changing search scope',async()=>{
     api.request.mockImplementation(async path=>path==='/external/accounts'?{accounts:[active]}:page([message('legacy')]))
     const w=render(Unified),s=useUnifiedStore()

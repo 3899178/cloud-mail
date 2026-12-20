@@ -12,6 +12,7 @@ app.get(base, async c => {
   // gateways pass syncFeatures through unchanged, which the UI ignores.
   const features = {
     unreadFilter: syncFeatures?.unreadFilter === true,
+    attachmentFilter: syncFeatures?.attachmentFilter === true,
     sendLookup: syncFeatures?.sendLookup === true,
     verifyReplacement: syncFeatures?.verifyReplacement === true,
     preferences: syncFeatures?.preferences === true

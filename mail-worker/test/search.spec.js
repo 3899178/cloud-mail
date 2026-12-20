@@ -71,6 +71,37 @@ it('rejects unconfirmed legacy HTML search and forwards a pending external index
  expect(pending.status).toBe(503);
  expect((await pending.json()).error.code).toBe('BODY_INDEX_PENDING');
 });
+it('filters local attachments by owner, account and mail before paging and never duplicates a message',async()=>{
+ const rows=Array.from({length:55},(_,i)=>env.db.prepare("INSERT INTO email(email_id,user_id,account_id,subject,create_time) VALUES(?,1,1,'recent','2026-02-01 00:00:00')").bind(10+i));
+ await env.db.batch(rows);
+ for(let i=1;i<=5;i++)await insert(i,{subject:'mail '+i,html:'<b>收</b>据'});
+ await env.db.prepare('UPDATE email SET unread=1 WHERE email_id=3').run();
+ for(const [id,user,account] of [[1,1,1],[1,1,1],[2,1,1],[3,1,1],[4,2,1],[5,1,2]]){
+  await env.db.prepare("INSERT INTO attachments(email_id,user_id,account_id,key) VALUES(?,?,?,'fixture')").bind(id,user,account).run();
+ }
+ const query='source=cloud-mail&attachments=with';
+ const filtered=(await (await req(query)).json()).data;
+ expect(filtered.attachments).toBe('with');
+ expect(filtered.items.map(item=>item.subject).sort()).toEqual(['mail 1','mail 2','mail 3']);
+ expect(filtered.items.every(item=>item.hasAttachments===true)).toBe(true);
+ const combined=query+'&limit=1&readState=unread&searchField=body&search='+encodeURIComponent('收据');
+ const first=(await (await req(combined)).json()).data;
+ expect(first.nextCursor).toBeTruthy();
+ const last=(await (await req(combined+'&cursor='+encodeURIComponent(first.nextCursor))).json()).data;
+ expect(last.nextCursor).toBeNull();
+ expect([...first.items,...last.items].map(item=>item.subject).sort()).toEqual(['mail 1','mail 2']);
+ expect((await req('source=cloud-mail&attachments=typo')).status).toBe(400);
+ expect((await (await req('source=cloud-mail&limit=1')).json()).data.items[0].hasAttachments).toBe(false);
+});
+it('treats ignored or contradicted attachment filtering as unavailable, including on empty pages',async()=>{
+ env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test';
+ for(const reply of [{items:[]},{attachments:'with',items:[{hasAttachments:false}]}]){
+  env.MAIL_SYNC={fetch:async()=>Response.json(reply)};
+  expect((await req('source=external&attachments=with')).status).toBe(503);
+  const mixed=(await (await req('attachments=with')).json()).data;
+  expect(mixed.incomplete).toBe(true);expect(mixed.nextCursor).toBeNull();
+ }
+});
 it('uses literal wildcard/quote terms and rejects invalid input before a broad listing',async()=>{
  await insert(1,{subject:'10%_! receipt'});await insert(2,{subject:'10000 receipt'});
  const r=await req(new URLSearchParams({source:'cloud-mail',search:'10%_!',searchField:'subject'}));expect((await r.json()).data.items).toHaveLength(1);

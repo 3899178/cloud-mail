@@ -9,6 +9,10 @@
       <select data-search-field v-model="searchField" aria-label="搜索字段"><option value="all">全部内容</option><option value="subject">主题</option><option value="sender">发件人</option><option value="body">正文</option></select>
       <input ref="searchInput" data-search-text v-model="searchText" type="search" maxlength="200" aria-label="搜索关键词" placeholder="搜索当前邮箱范围内已收录的邮件" />
       <button v-if="store.features.unreadFilter || store.unreadOnly" ref="unreadButton" type="button" data-unread-only :aria-pressed="store.unreadOnly" @click="toggleUnread">{{store.features.unreadFilter?(store.unreadOnly?'✓ 只看未读':'只看未读'):'取消未读筛选'}}</button>
+      <button v-if="store.features.attachmentFilter || store.attachmentsOnly" type="button" data-attachments-only
+        :aria-pressed="store.attachmentsOnly" @click="submitSearch(store.unreadOnly,!store.attachmentsOnly)">
+        {{store.features.attachmentFilter?(store.attachmentsOnly?'✓ 含附件':'含附件'):'取消附件筛选'}}
+      </button>
       <button type="submit">搜索</button><button data-clear-search type="button" @click="clearSearch">清除</button>
       <small v-if="store.search.text" role="status">搜索条件 · {{store.search.text}}</small>
     </form>
@@ -26,10 +30,13 @@
     <div class="unified-columns">
       <section ref="listPane" class="message-list" aria-label="统一邮件列表" tabindex="-1">
         <p v-if="!store.loading && !store.error && !store.incomplete && !store.items.length && (attentionCount || store.accountsError)" class="empty">部分账号的同步状态需要核对。当前已收录范围内没有符合条件的邮件。</p>
-        <p v-else-if="completeList && !store.items.length" class="empty">{{store.search.text?'未找到匹配邮件':store.unreadOnly?'暂无未读邮件':'暂无邮件'}}</p>
+        <p v-else-if="completeList && !store.items.length" class="empty">{{emptyText}}</p>
         <button v-for="message in store.items" :key="message.ref" :data-message-ref="message.ref" class="message-row" :class="{unread:message.unread,selected:store.detail?.ref===message.ref}" @click="openMessage(message.ref)">
           <span class="row-top"><strong :title="message.from">{{message.from || '未知发件人'}}</strong><time :title="date(message.receivedAt)">{{compactDate(message.receivedAt)}}</time></span>
-          <span class="subject">{{message.subject || '（无主题）'}}</span>
+          <span class="subject"><svg v-if="message.hasAttachments===true" class="attachment-mark" role="img"
+            aria-label="含附件" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M21 11.5 12 20.5a6.36 6.36 0 0 1-9-9l9-9a4.24 4.24 0 0 1 6 6l-9 9a2.12 2.12 0 0 1-3-3l8-8"/>
+          </svg>{{message.subject || '（无主题）'}}</span>
           <small class="row-origin" :style="{borderLeft:'3px solid '+accountColor(message.accountId),paddingLeft:'6px'}">{{message.source==='cloud-mail'?'Cloud Mail':sourceAccount(message)?.provider || '外部'}} · <span v-if="message.source==='external' && sourceAccount(message)?.preferences?.alias">{{sourceAccount(message).preferences.alias}} · </span>{{sourceAccount(message)?.address || (message.source==='cloud-mail'?'本地邮箱':'外部邮箱')}} · {{folderName(message.folder)}}</small>
           <small class="row-state" v-if="message.source==='external'">{{store.accountsError || !sourceAccount(message)?'状态待刷新':accountStatus(sourceAccount(message),store.accountsObservedAt)}}</small>
         </button>
@@ -78,6 +85,11 @@ const completeList=computed(()=>!store.loading && !store.nextCursor && !store.er
   !store.resetRequired && !attentionCount.value && !store.accountsError && !(store.accountsLoading && !store.accountsReceivedAt) &&
   store.items.every(item=>item.source!=='external' || externalById.value.has(item.accountId)))
 const unreadCount=computed(()=>store.items.reduce((count,item)=>count+Number(item.unread===true),0))
+const emptyText=computed(()=>{
+  if(store.search.text)return '未找到匹配邮件'
+  if(store.attachmentsOnly)return store.unreadOnly?'暂无含附件的未读邮件':'暂无含附件的邮件'
+  return store.unreadOnly?'暂无未读邮件':'暂无邮件'
+})
 const selectedAddress=computed(()=>store.selection.source==='external'?store.accounts.find(a=>a.id===store.selection.accountId)?.address:'')
 const operationBusy=computed(()=>['queued','running'].includes(store.operation?.state))
 const externalById=computed(()=>new Map(store.accounts.map(account=>[account.id,account])))
@@ -147,11 +159,11 @@ function backToList(){
 }
 function refresh(){indexAttempts=0;cancelRetry?.();store.load({refresh:true})}
 function toggleUnread(){submitSearch(!store.unreadOnly)}
-function submitSearch(unreadOnly=store.unreadOnly){
-  try{store.setSearch(searchText.value,searchField.value,unreadOnly);searchText.value=store.search.text;indexAttempts=0;cancelRetry?.();store.load()}
+function submitSearch(unreadOnly=store.unreadOnly,attachmentsOnly=store.attachmentsOnly){
+  try{store.setSearch(searchText.value,searchField.value,unreadOnly,attachmentsOnly);searchText.value=store.search.text;indexAttempts=0;cancelRetry?.();store.load()}
   catch{store.error='INVALID_INPUT'}
 }
-function clearSearch(){searchText.value='';searchField.value='all';submitSearch(false)}
+function clearSearch(){searchText.value='';searchField.value='all';submitSearch(false,false)}
 function localCompose(){ui.writerRef?.open()}
 async function compose(kind){
   cancelImport()
@@ -171,6 +183,7 @@ watch(()=>store.detail?.ref,()=>{
 watch(()=>[store.selection.source,store.selection.accountId],()=>{indexAttempts=0;if(viewLease.current())store.load()})
 const indexing = code=>['LOCAL_INDEX_NOT_READY','BODY_INDEX_PENDING'].includes(code)
 const listError=computed(()=>{
+  if(store.error==='ATTACHMENT_FILTER_UNAVAILABLE')return '当前服务暂不支持附件筛选，请取消附件筛选后重试。'
   if(store.error==='FILTER_UNAVAILABLE')return '当前服务暂不支持未读筛选，请清除筛选后重试。'
   if(store.error==='LOCAL_INDEX_NOT_READY')return '本地邮件索引正在初始化，请稍候。'
   if(store.error==='STORAGE_FULL')return '同步服务可用空间不足，暂时无法整理邮件正文。可先按主题或发件人搜索。'
@@ -212,7 +225,8 @@ onBeforeUnmount(()=>{
 })
 </script>
 <style scoped>
-.unified-search [data-unread-only][aria-pressed="true"]{color:var(--el-color-primary);background:var(--el-color-primary-light-9);border-color:currentColor;font-weight:600}
+.unified-search button[aria-pressed="true"]{color:var(--el-color-primary);background:var(--el-color-primary-light-9);border-color:currentColor;font-weight:600}
+.attachment-mark{color:var(--el-color-primary);vertical-align:-2px;margin-right:5px}
 .unified-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--el-border-color);flex-shrink:0}.unified-search input{flex:1;min-width:160px}.unified-search input,.unified-search select{padding:8px;color:var(--el-text-color-primary);background:var(--el-bg-color);border:1px solid var(--el-border-color);border-radius:6px}.unified-search small{flex-basis:100%;overflow-wrap:anywhere;color:var(--el-text-color-secondary)}
 .unified-mailbox{display:flex;flex-direction:column;min-height:0;height:100%;min-width:0;overflow:hidden;color:var(--el-text-color-primary)}.unified-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--el-border-color);flex-shrink:0}.unified-toolbar h1{font-size:18px;margin:0 auto 0 0;overflow-wrap:anywhere}.unified-columns{display:grid;grid-template-columns:minmax(240px,38%) minmax(0,1fr);flex:1;min-height:0}.message-list,.message-detail{overflow-y:auto;min-width:0;min-height:0;overscroll-behavior:contain}.message-list{border-right:1px solid var(--el-border-color)}.message-row{width:100%;border:0;border-radius:0;border-bottom:1px solid var(--el-border-color);padding:14px 16px;text-align:left;display:grid;gap:8px;line-height:1.45;overflow-wrap:anywhere}.message-row.unread{box-shadow:inset 3px 0 var(--el-color-primary)}.message-row.selected{background:var(--el-color-primary-light-9)}.message-row small,.message-meta,.privacy-note{font-size:12px;color:var(--el-text-color-secondary)}.row-top{display:flex;gap:10px;justify-content:space-between;align-items:start}.row-top time{font-size:11px;flex-shrink:0;font-weight:normal}.row-top strong{font-weight:inherit}.unread .row-top strong{font-weight:700}.message-detail{padding:16px 22px}.message-detail h2{font-size:22px;overflow-wrap:anywhere}.sender{overflow-wrap:anywhere}.detail-actions{display:flex;gap:8px;flex-wrap:wrap}.plain-body{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere;line-height:1.6}.attachments{display:grid;gap:12px;margin-top:28px}.attachments a{color:var(--el-color-primary);overflow-wrap:anywhere}.empty{padding:20px;color:var(--el-text-color-secondary)}button{background:var(--el-bg-color);color:inherit;border:1px solid var(--el-border-color);border-radius:5px;padding:7px 10px;cursor:pointer}button:disabled{opacity:.5;cursor:default}.status-banner{margin:0;padding:10px 16px;background:var(--el-fill-color-light);font-size:13px;line-height:1.5}.status-banner button{margin-left:8px}.load-more{margin:15px}.message-row:hover{background:var(--el-fill-color-light)}[role=alert]{color:var(--el-color-danger)}
 .attention-banner{background:var(--el-color-warning-light-9);color:var(--el-text-color-primary);border-bottom:1px solid var(--el-color-warning-light-7)}

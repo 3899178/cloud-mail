@@ -10,9 +10,11 @@ beforeEach(async()=>{await fixture();token=await auth();});
 const req=(path,init={})=>app.request(origin+path,{...init,headers:{Authorization:token,...init.headers}},env);
 it('negotiates only explicitly supported desktop actions with the sync service',async()=>{
  env.MAIL_SYNC_GATEWAY_KEY='07'.repeat(32);env.MAIL_SYNC_URL='https://sync.example.test';
- const fields={unreadFilter:false,sendLookup:false,verifyReplacement:false,preferences:false};
+ const fields={unreadFilter:false,attachmentFilter:false,sendLookup:false,verifyReplacement:false,preferences:false};
  for(const [syncFeatures,expected] of [
    [undefined,fields],
+   [{attachmentFilter:'true'},fields],
+   [{attachmentFilter:true},{...fields,attachmentFilter:true}],
    [{unreadFilter:true,sendLookup:1,preferences:'true',unsafe:true},{...fields,unreadFilter:true}]
  ]){
    env.MAIL_SYNC={fetch:async()=>Response.json({accounts:[],syncFeatures,features:{sendLookup:true}})};

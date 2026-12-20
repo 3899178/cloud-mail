@@ -2,7 +2,7 @@ import { encodeSourceRef, decodeCursor, encodeCursor, fail } from '../../../shar
 import { localDto } from './unified-local';
 import { syncRequest, boundedBody, parseJson } from './sync-gateway';
 import { Parser } from 'htmlparser2';
-import { parseReadState, parseMailSearch, mailSearchPredicate, readerText, searchesBody, bodySearchVersion } from '../../../shared/unified-mail/search.mjs';
+import { parseReadState, parseAttachmentFilter, parseMailSearch, mailSearchPredicate, readerText, searchesBody, bodySearchVersion } from '../../../shared/unified-mail/search.mjs';
 const BATCH = 200;
 // Auxiliary index is operator-created. No DDL or changes to legacy mail schema here.
 async function advanceIndex(db) {
@@ -84,13 +84,17 @@ async function localPage(c, {
   cursor,
   accountId,
   search,
-  unreadOnly
+  unreadOnly,
+  withFiles
 }) {
   const db = c.env.db;
   await advanceIndex(db);
   const owner = c.get('user').userId;
   const filters = ['e.user_id=?', 'a.user_id=?', 'e.is_del=0', 'a.is_del=0', 'e.type=0'];
   if (unreadOnly) filters.push('e.unread=0');
+  // Match the same scope as localDetail without multiplying rows for multi-file mail.
+  const hasFiles = 'EXISTS(SELECT 1 FROM attachments f WHERE f.email_id=e.email_id AND f.account_id=e.account_id AND f.user_id=e.user_id)';
+  if (withFiles) filters.push(hasFiles);
   const args = [owner, owner];
   if (accountId) {
     filters.push('e.account_id=?');
@@ -110,14 +114,15 @@ async function localPage(c, {
     FROM email m LEFT JOIN unified_reader_v1 b ON b.email_id=m.email_id)` : 'email';
   const [status,page,index] = await db.batch([
     db.prepare('SELECT ready,EXISTS(SELECT 1 FROM unified_feed_queue) AS pending FROM unified_feed_state WHERE id=1'),
-    db.prepare(`SELECT e.email_id,e.account_id,e.create_time,e.subject,e.send_email,e.unread,e.type,i.ref,i.received_at
+    db.prepare(`SELECT e.email_id,e.account_id,e.create_time,e.subject,e.send_email,e.unread,e.type,i.ref,i.received_at,
+      ${withFiles ? '1' : hasFiles} AS has_files
       FROM unified_feed_index i JOIN ${table} e ON e.email_id=i.email_id JOIN account a ON a.account_id=e.account_id
       WHERE ${filters.join(' AND ')} ORDER BY i.received_at DESC,i.ref COLLATE BINARY DESC LIMIT ?`).bind(...args,limit),
     ...(ready ? [ready] : []),
   ]);
   if (!status.results[0]?.ready || status.results[0].pending) fail('LOCAL_INDEX_NOT_READY');
   if (index?.results[0]?.pending) fail('BODY_INDEX_PENDING');
-  return page.results.map(localDto);
+  return page.results.map(row=>({...localDto(row),hasAttachments:row.has_files===1}));
 }
 export async function unifiedFeed(c) {
   const q = c.req.query(),
@@ -125,6 +130,7 @@ export async function unifiedFeed(c) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('INVALID_INPUT');
   const search = parseMailSearch(q.search, q.searchField);
   const unreadOnly = parseReadState(q.readState) === 'unread';
+  const withFiles = parseAttachmentFilter(q.attachments) === 'with';
   const source = q.source || 'all';
   if (!['all', 'cloud-mail', 'external'].includes(source)) fail('INVALID_INPUT');
   if (q.cursor) decodeCursor(q.cursor);
@@ -134,7 +140,8 @@ export async function unifiedFeed(c) {
     cursor: q.cursor,
     accountId: q.accountId,
     search,
-    unreadOnly
+    unreadOnly,
+    withFiles
   });
   let external = [],
     more = false,
@@ -144,6 +151,7 @@ export async function unifiedFeed(c) {
       limit: String(Math.min(limit + 1, 100))
     });
     if (unreadOnly) query.set('readState', 'unread');
+    if (withFiles) query.set('attachments', 'with');
     if (q.cursor) query.set('cursor', q.cursor);
     if (q.accountId) query.set('accountId', q.accountId);
     if (search.text) { query.set('search', search.text); query.set('searchField', search.field); }
@@ -151,6 +159,8 @@ export async function unifiedFeed(c) {
       path: '/v1/messages?' + query.toString()
     }), 5 * 1024 * 1024));
     // An older sync service silently ignores unknown parameters, even on empty pages.
+    if (!Array.isArray(data?.items)) fail('SYNC_UNAVAILABLE');
+    if (withFiles && (data.attachments !== 'with' || data.items.some(row => row?.hasAttachments !== true))) fail('SYNC_UNAVAILABLE');
     if (unreadOnly && (data.readState !== 'unread' || data.items.some(row => row.unread !== true))) fail('SYNC_UNAVAILABLE');
     if (searchesBody(search) && data.bodySearch !== bodySearchVersion) fail('SYNC_UNAVAILABLE');
     external = data.items;
@@ -164,6 +174,7 @@ export async function unifiedFeed(c) {
   return {
     items,
     ...(unreadOnly ? { readState: 'unread' } : {}),
+    ...(withFiles ? { attachments: 'with' } : {}),
     nextCursor: !incomplete && items.length && (ordered.length > limit || more) ? encodeCursor(items.at(-1)) : null,
     incomplete,
     resetRequired: incomplete,

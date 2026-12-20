@@ -7,6 +7,7 @@ const quiet = e => ['STALE_SESSION','ERR_CANCELED','AbortError'].includes(codeOf
 const terminal = operation => ['succeeded','failed'].includes(operation?.state)
 const desktopFeatures = features => ({
   unreadFilter: features?.unreadFilter === true,
+  attachmentFilter: features?.attachmentFilter === true,
   sendLookup: features?.sendLookup === true,
   verifyReplacement: features?.verifyReplacement === true,
   preferences: features?.preferences === true
@@ -14,15 +15,17 @@ const desktopFeatures = features => ({
 const newer = (a,b) => a.receivedAt>b.receivedAt || (a.receivedAt===b.receivedAt && a.ref>b.ref)
 export const useUnifiedStore = defineStore('unified', {
   // Never persisted: source refs, bodies, upload capabilities and credentials.
-  state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, unreadOnly:false, items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false, accountsObservedAt:null, accountsReceivedAt:null,
+  state: () => ({ selection:{source:'all',accountId:null}, search:{text:'',field:'all'}, unreadOnly:false, attachmentsOnly:false,
+    items:[], detail:null, accounts:[], localAccounts:[], accountsError:'', accountsLoading:false, accountsObservedAt:null, accountsReceivedAt:null,
     features:desktopFeatures(), readingPosition:null, openingAccountId:null, rangeEnd:null, nextCursor:null, incomplete:false, resetRequired:false, sources:{}, listChanges:[], loading:false, error:'', detailError:'',
     operation:null, operationError:'', listGeneration:0, detailGeneration:0, operationGeneration:0, accountGeneration:0 }),
   actions: {
-    setSearch(text,field='all',unreadOnly=this.unreadOnly) {
+    setSearch(text,field='all',unreadOnly=this.unreadOnly,attachmentsOnly=this.attachmentsOnly) {
       const next=parseMailSearch(text,field)
       this.clearMessages()
       this.search=next
       this.unreadOnly=unreadOnly
+      this.attachmentsOnly=attachmentsOnly
     },
     select(source,accountId=null) {
       this.clearMessages()
@@ -105,12 +108,16 @@ export const useUnifiedStore = defineStore('unified', {
       const boundary=refresh && !append && !this.incomplete && !this.resetRequired ? this.rangeEnd : null
       const query={source:this.selection.source,limit:50}
       if(this.unreadOnly)query.readState='unread'
+      if(this.attachmentsOnly)query.attachments='with'
       if(this.search.text){query.search=this.search.text;query.searchField=this.search.field}
       if(this.selection.accountId!==null)query.accountId=this.selection.accountId
       this.listChanges=[]; this.loading=true; this.error=''
       try {
         const getPage=async params=>{
           const result=await request('/unified/messages',{query:params,signal:lease.signal})
+          if(params.attachments==='with' && (result?.attachments!=='with' || !Array.isArray(result.items) || result.items.some(row=>row?.hasAttachments!==true))) {
+            throw Object.assign(new Error(),{code:'ATTACHMENT_FILTER_UNAVAILABLE'})
+          }
           if(params.readState==='unread' && (result.readState!=='unread'||result.items.some(row=>row.unread!==true))) {
             throw Object.assign(new Error(),{code:'FILTER_UNAVAILABLE'})
           }

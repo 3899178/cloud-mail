@@ -9,7 +9,7 @@ import { choice, errorCode, integer, text, mailboxPreferences } from './validati
 import { createAttachments } from './attachments.mjs';
 import { createReconciliation } from './reconciliation.mjs';
 import { Parser } from 'htmlparser2';
-import { parseReadState, parseMailSearch, mailSearchPredicate, readerText, searchesBody, bodySearchVersion } from '../../../../shared/unified-mail/search.mjs';
+import { parseReadState, parseAttachmentFilter, parseMailSearch, mailSearchPredicate, readerText, searchesBody, bodySearchVersion } from '../../../../shared/unified-mail/search.mjs';
 
 const accountQuery = `SELECT a.*, h.attempted,h.retry_at,h.succeeded,h.failed,h.failures,h.phase,
   p.alias,p.group_name,p.pinned,p.revision,
@@ -273,7 +273,7 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now, diskSp
         return { inserted, checkpoint: clean };
       });
     },
-    list(who, { limit = 50, cursor, accountId, search, searchField, readState } = {}) {
+    list(who, { limit = 50, cursor, accountId, search, searchField, readState, attachments: attachmentMode } = {}) {
       owner(who); integer(limit, 1, 100);
       const query = parseMailSearch(search, searchField);
       const body = searchesBody(query);
@@ -283,14 +283,23 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now, diskSp
       if (accountId !== undefined) { accountRow(who, accountId); where += ' AND account_id=?'; args.push(accountId); }
       const unreadOnly = parseReadState(readState) === 'unread';
       if (unreadOnly) where += ' AND unread=1';
+      const withFiles = parseAttachmentFilter(attachmentMode) === 'with';
+      const hasFiles = 'EXISTS(SELECT 1 FROM attachments f WHERE f.owner_id=msg.owner_id AND f.ref=msg.ref AND f.account_id=msg.account_id)';
+      if (withFiles) where += ' AND ' + hasFiles;
       if (filter.sql) { where += ' AND ' + filter.sql; args.push(...filter.args); }
       if (after) { where += ' AND (received_at<? OR (received_at=? AND ref<?))'; args.push(after.receivedAt, after.receivedAt, after.ref); }
       if (body) prepareBodies(who, accountId);
       const table = body ? `(SELECT m.*, CASE WHEN m.html_body='' THEN m.text_body ELSE b.visible END AS reader_text
         FROM messages m LEFT JOIN reader_body_v1 b ON b.owner_id=m.owner_id AND b.ref=m.ref)` : 'messages';
-      const rows = all(`SELECT ref,account_id,received_at,subject,sender,unread,folder FROM ${table} WHERE ${where} ORDER BY received_at DESC,ref DESC LIMIT ?`, ...args, limit + 1);
-      const more = rows.length > limit; const items = rows.slice(0, limit).map(r => messageDto(r));
-      return { items, ...(body ? {bodySearch:bodySearchVersion} : {}), ...(unreadOnly ? { readState: 'unread' } : {}), nextCursor: more ? encodeCursor(items.at(-1)) : null };
+      const rows = all(`SELECT ref,account_id,received_at,subject,sender,unread,folder,
+        ${withFiles ? '1' : hasFiles} AS has_files FROM ${table} msg WHERE ${where}
+        ORDER BY received_at DESC,ref DESC LIMIT ?`, ...args, limit + 1);
+      const items = rows.slice(0, limit).map(r => ({...messageDto(r), hasAttachments: r.has_files === 1}));
+      return {
+        items, ...(body ? {bodySearch:bodySearchVersion} : {}), ...(unreadOnly ? { readState: 'unread' } : {}),
+        ...(withFiles ? {attachments:'with'} : {}),
+        nextCursor: rows.length > limit ? encodeCursor(items.at(-1)) : null,
+      };
     },
     get(who, ref) {
       const message = messageDto(messageRow(who, ref), true);
