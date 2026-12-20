@@ -8,7 +8,22 @@ function delayed(account, observedAt) {
     observedAt - at >= delayThreshold
 }
 
+function waitingForRetry(a, observedAt) {
+  return a.status === 'error' && a.health?.phase !== 'partial' &&
+    Number.isSafeInteger(observedAt) && Number.isSafeInteger(a.health?.nextRetryAt) &&
+    a.health.nextRetryAt > observedAt
+}
+
+export function issueCategory(a, observedAt) {
+  if (!needsAttention(a, observedAt)) return null
+  if (['needs-auth','pending'].includes(a.status)) return 'auth'
+  if (a.status === 'paused') return 'paused'
+  if (waitingForRetry(a, observedAt)) return 'retry'
+  return 'sync'
+}
+
 export function accountStatus(account, observedAt) {
+  if (waitingForRetry(account, observedAt)) return '等待自动重试'
   if (account.health?.pendingMessageCount && ['active','connecting'].includes(account.status) ||
       account.status==='error' && account.health?.phase==='partial') return '部分收录'
   if (delayed(account, observedAt)) return account.health?.lastSuccessAt ? '同步延迟' : '检查用时较长'

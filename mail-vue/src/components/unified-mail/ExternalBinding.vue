@@ -42,7 +42,11 @@
         <option value="">未分组</option>
       </select>
       <button :aria-pressed="!onlyIssues && !query && group===null" @click="reset()">全部 {{store.accounts.length}}</button>
-      <button :aria-pressed="onlyIssues" :disabled="!!store.accountsError" @click="onlyIssues=true">需要处理 {{store.accountsError?'—':issues}}</button>
+      <button :aria-pressed="onlyIssues && !category" :disabled="!!store.accountsError" @click="onlyIssues=true;category=null">需要处理 {{store.accountsError?'—':issues}}</button>
+    </div>
+    <div v-if="onlyIssues && !store.accountsError && store.accounts.length" class="issue-types" role="group" aria-label="按问题类型筛选账号">
+      <button v-for="(label,key) in issueLabels" :key="key" :data-issue="key" :aria-pressed="category===key"
+        @click="category=category===key?null:key">{{label}} {{counts[key]}}</button>
     </div>
     <p v-if="store.accounts.length && !rows.length">没有符合条件的账号</p>
     <div class="health-list">
@@ -55,15 +59,18 @@
             <span class="group" v-if="account.preferences?.group">{{account.preferences.group}}</span>
           </strong>
           <span :class="{attention:!store.accountsError && needsAttention(account,store.accountsObservedAt)}">{{store.accountsError?'状态待刷新':(needsAttention(account,store.accountsObservedAt)?'⚠ ':'')+accountStatus(account,store.accountsObservedAt)}}</span>
-          <span v-if="account.health" :title="absolute(account.health.lastSuccessAt)">完整同步 · {{lastSuccess(account,store.accountsObservedAt)}}</span>
+          <span v-if="store.accountsError">上次记录 · {{absolute(account.health?.lastSuccessAt)}}</span>
+          <span v-else-if="account.health" :title="absolute(account.health.lastSuccessAt)">完整同步 · {{lastSuccess(account,store.accountsObservedAt)}}</span>
           <span v-else>同步时间未知</span>
           <span>{{selected===account.id?'收起 ↑':'诊断 ↓'}}</span>
         </button>
         <div v-show="selected===account.id" :aria-hidden="selected!==account.id" class="diagnosis">
+          <p v-if="!store.accountsError && onlyIssues && selected===account.id && (category ? issueCategory(account,store.accountsObservedAt)!==category : !needsAttention(account,store.accountsObservedAt))" role="status">状态已变化，收起后将从当前筛选中移除。</p>
           <p>{{store.accountsError?'当前仅显示上次快照，请刷新状态后再操作。':diagnosis(account,store.accountsObservedAt)}}</p>
           <p v-if="account.health?.pendingMessageCount">有 {{account.health.pendingMessageCount}} 封邮件超出收录限制，仍保留在源邮箱。</p>
           <p v-if="account.health">上次完整同步 {{absolute(account.health.lastSuccessAt)}} · 上次尝试 {{absolute(account.health.lastAttemptAt)}}</p>
-          <p v-if="account.health?.nextRetryAt">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}</p>
+          <p v-if="!store.accountsError && issueCategory(account,store.accountsObservedAt)==='retry'">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}，无需重复点击。</p>
+          <p v-else-if="!store.accountsError && account.status==='error' && account.health?.nextRetryAt && store.accountsObservedAt >= account.health.nextRetryAt">已到最早重试时间，尚未确认新结果。请刷新状态。</p>
           <p v-if="account.health?.lastFailureAt">上次失败 {{absolute(account.health.lastFailureAt)}} · 连续失败 {{account.health.failureCount}} 次</p>
           <div class="actions">
             <button v-if="account.preferences && store.features.preferences" :data-organize="account.id" :disabled="locked(account)" @click="organize(account,$event)">备注与分组</button>
@@ -90,13 +97,14 @@ import { useUnifiedStore } from '@/store/unified.js'
 import { useUserStore } from '@/store/user.js'
 import { session } from '@/auth/session.js'
 import { request } from '@/request/unified.js'
-import { bindingError, accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale } from './status.js'
+import { bindingError, accountColor, needsAttention, diagnosis, lastSuccess, accountStatus, safeCode, stale, issueCategory } from './status.js'
 const store=useUnifiedStore()
 const owner=useUserStore()
 const opened=ref(false), editing=ref(null), challenge=ref(null), busy=ref(false), error=ref(''), notice=ref(''), removing=ref(null)
 const route=useRoute(), router=useRouter()
 const selected=ref(null), selectedSummary=ref(null), bindingForm=ref(null), organizing=ref(null)
-const {query,group,groups,onlyIssues,issues,rows,reset}=useMailboxFilters(store,route.query.health==='attention',selected)
+const issueLabels={auth:'授权与验证',retry:'等待重试',paused:'已暂停',sync:'同步问题'}
+const {query,group,groups,onlyIssues,issues,rows,reset,category,counts}=useMailboxFilters(store,route.query.health==='attention',selected)
 const working=reactive(new Set()), results=reactive(new Map())
 const locked=a=>!!store.accountsError || working.has(a.id) || editing.value?.id===a.id || organizing.value===a.id
 const absolute=at=>at?new Date(at).toLocaleString('zh-CN',{timeZoneName:'short'}):'暂无记录'
@@ -123,7 +131,7 @@ watch(rows,list=>{
   if(selected.value && !list.some(a=>a.id===selected.value)){selected.value=null;removing.value=null}
 })
 watch(()=>route.query.health,value=>reset(value==='attention'))
-watch(onlyIssues,()=>{selected.value=null;removing.value=null})
+watch([onlyIssues,category],()=>{selected.value=null;removing.value=null})
 const providers=[['gmail','Gmail'],['qq','QQ'],['outlook','Outlook'],['proton','Proton'],['icloud','iCloud'],['163','163'],['126','126'],['yeah','yeah'],['school','学校邮箱'],['imap','其他 IMAP']]
 const defaults=()=>({provider:'gmail',address:'',authType:'oauth',password:'',mailboxPassword:'',code:'',user:'',manual:false,imapHost:'',imapPort:993,smtpHost:'',smtpPort:465,smtpTLS:'implicit'})
 const form=reactive(defaults()); let generation=0, disposed=false
@@ -272,7 +280,9 @@ defineExpose({begin})
 .account-title .group,.account-title .pin{display:inline-block;font-weight:500;font-size:12px;border-radius:4px;padding:0 5px;background:var(--el-fill-color);color:var(--el-text-color-regular)}
 .account-title .pin{background:var(--el-color-primary-light-9);color:var(--el-color-primary);margin-right:5px}
 .health-tools input{min-width:140px;flex:1;padding:8px 12px;border:1px solid var(--el-border-color);border-radius:6px;color:inherit;background:var(--el-bg-color)}
-.health-tools button[aria-pressed=true]{color:var(--el-color-primary);background:var(--el-color-primary-light-9)}
+.issue-types{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
+.issue-types button{font-size:13px;font-variant-numeric:tabular-nums;background:var(--el-bg-color)}
+.issue-types button[aria-pressed=true],.health-tools button[aria-pressed=true]{color:var(--el-color-primary);background:var(--el-color-primary-light-9);border-color:currentColor}
 .health-list{max-height:58vh;overflow:auto}
 .bound-account{margin:0;padding:0;border:0;border-bottom:1px solid var(--el-border-color-lighter);border-radius:0;display:block}
 .summary{border:0;border-left:4px solid var(--identity);border-radius:0;display:grid;align-items:center;gap:10px;grid-template-columns:minmax(0,1fr) 9em 15em 5em;text-align:left;width:100%;background:transparent;padding:14px;font-size:13px}

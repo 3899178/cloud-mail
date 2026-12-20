@@ -1387,6 +1387,59 @@ describe('returning to a hidden mail tab', () => {
 
 describe('desktop account diagnostics',()=>{
   const observedAt=1800000000000
+  it('splits 50 accounts by actionable diagnosis, combines search, and hides stale retry advice offline',async()=>{
+    const accounts=Array.from({length:50},(_,i)=>({...account,id:String(i),address:'user'+i+'@test',status:'active',errorCode:null}))
+    accounts[0].status='needs-auth'
+    accounts[1].status='paused'
+    accounts[2].status='pending'
+    Object.assign(accounts[3],{status:'error',errorCode:'PROVIDER_TIMEOUT',health:{nextRetryAt:observedAt+61000}})
+    Object.assign(accounts[4],{status:'error',health:{nextRetryAt:observedAt}})
+    accounts[5].health={lastSuccessAt:observedAt-600000}
+    Object.assign(accounts[6],{status:'error',health:{phase:'partial',pendingMessageCount:1}})
+    api.request.mockResolvedValue({accounts,observedAt})
+    const w=render(Binding);await flushPromises()
+    await w.get('.health-tools button:last-child').trigger('click')
+    expect(w.findAll('.summary')).toHaveLength(7)
+    const category=key=>w.get('[data-issue="'+key+'"]')
+    expect(category('auth').text()).toContain('授权与验证 2')
+    expect(category('retry').text()).toContain('等待重试 1')
+    expect(category('paused').text()).toContain('已暂停 1')
+    expect(category('sync').text()).toContain('同步问题 3')
+    await category('auth').trigger('click')
+    await w.get('[aria-label="筛选账号"]').setValue('user2@')
+    expect(w.get('.summary').text()).toContain('user2@test')
+    expect(category('auth').text()).toContain('授权与验证 1')
+    await w.get('[aria-label="筛选账号"]').setValue('')
+    await category('retry').trigger('click')
+    expect(w.findAll('.summary')).toHaveLength(1)
+    expect(w.get('.summary').text()).toContain('等待自动重试')
+    await w.get('.summary').trigger('click')
+    expect(w.get('.diagnosis').text()).toContain('最早自动重试时间')
+    api.request.mockRejectedValue(new Error('offline'))
+    await useUnifiedStore().loadAccounts()
+    expect(w.find('[data-issue]').exists()).toBe(false)
+    expect(w.text()).not.toContain('最早自动重试时间')
+    expect(w.text()).not.toContain('刚刚')
+    expect(w.findAll('.summary')).toHaveLength(50)
+  })
+  it('keeps an open diagnosis until collapse as the retry deadline passes, without assuming success',async()=>{
+    const retry={...account,status:'error',health:{nextRetryAt:observedAt+1000}}
+    api.request.mockResolvedValue({accounts:[retry],observedAt})
+    const w=render(Binding);await flushPromises()
+    await w.get('.health-tools button:last-child').trigger('click')
+    await w.get('[data-issue="retry"]').trigger('click')
+    await w.get('.summary').trigger('click')
+    api.request.mockResolvedValue({accounts:[retry],observedAt:observedAt+1000})
+    await useUnifiedStore().loadAccounts()
+    expect(w.get('[data-issue="retry"]').text()).toContain('等待重试 0')
+    expect(w.get('[data-issue="sync"]').text()).toContain('同步问题 1')
+    expect(w.get('.diagnosis').text()).toContain('尚未确认新结果')
+    expect(w.get('.diagnosis').text()).toContain('收起后')
+    await w.get('.summary').trigger('click')
+    expect(w.find('.summary').exists()).toBe(false)
+    await w.get('[data-issue="sync"]').trigger('click')
+    expect(w.get('.summary').text()).toContain('同步异常')
+  })
   const delayed={...account,status:'active',errorCode:null,health:{lastSuccessAt:observedAt-42*60000,phase:'complete'}}
   it('does not compare a device clock to a legacy service with no observation time',async()=>{
     api.request.mockResolvedValue({accounts:[delayed]})
