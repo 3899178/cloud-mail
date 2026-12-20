@@ -975,6 +975,45 @@ describe('external composer',()=>{
   })
 })
 describe('external operation recovery',()=>{
+  const record={id:'op',accountId:'1',kind:'reply',state:'succeeded',createdAt:1}
+  it('keeps the last result explicitly historical until a read-only recovery succeeds',async()=>{
+    api.request.mockResolvedValueOnce({operations:[record]}).mockRejectedValueOnce({code:'SYNC_UNAVAILABLE'}).mockResolvedValueOnce({operations:[]})
+    const w=render(History);useUnifiedStore().accounts=[account];await flushPromises()
+    expect(w.text()).toContain('qq@test')
+    expect(w.text()).toContain('回复')
+    expect(w.text()).toContain('服务商已接受')
+    await w.get('button').trigger('click');await flushPromises()
+    expect(w.get('[role=alert]').text()).toContain('同步服务')
+    expect(w.text()).toContain('上次查询')
+    expect(w.text()).toContain('qq@test')
+    expect(w.text()).not.toContain('暂无操作记录')
+    await w.get('button').trigger('click');await flushPromises()
+    expect(w.text()).toContain('暂无操作记录')
+    expect(w.find('[role=alert]').exists()).toBe(false)
+    for(const [path,options] of api.request.mock.calls){
+      expect(path).toBe('/external/operations')
+      expect(options.method??'GET').toBe('GET')
+    }
+  })
+  it('never prints unknown diagnostic details or substitutes an empty result on outage',async()=>{
+    api.request.mockRejectedValueOnce({code:'private-detail'}).mockResolvedValueOnce({operations:[{...record,state:'failed',kind:'mark-read',errorCode:'private-detail'}]})
+    const w=render(History);await flushPromises()
+    expect(w.get('[role=alert]').text()).toContain('稍后')
+    expect(w.text()).not.toContain('private-detail')
+    expect(w.text()).not.toContain('暂无操作记录')
+    await w.get('button').trigger('click');await flushPromises()
+    expect(w.text()).toContain('标为已读')
+    expect(w.text()).not.toContain('private-detail')
+  })
+  it('fails closed on malformed results and clears cached records on owner switch',async()=>{
+    api.request.mockResolvedValueOnce({operations:[record]}).mockResolvedValueOnce({operations:[null]})
+    const w=render(History);await flushPromises()
+    await w.get('button').trigger('click');await flushPromises()
+    expect(w.text()).toContain('上次查询')
+    owner.store.user.email='other@test';await flushPromises()
+    expect(w.find('article').exists()).toBe(false)
+    expect(w.find('[role=alert]').exists()).toBe(false)
+  })
   it('shows the original uncertain ledger outcome without a resend action',async()=>{
     api.request.mockResolvedValue({operations:[{id:'lost-response',accountId:'1',kind:'send',state:'uncertain',errorCode:'SEND_UNCERTAIN',createdAt:1}]})
     const w=render(History);await flushPromises();expect(w.text()).toContain('发送状态不确定');expect(w.text()).toContain('SEND_UNCERTAIN')
