@@ -148,6 +148,11 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
     },
   };
   const credentials = {
+    protocolVersion(who, id) {
+      accountRow(who, id);
+      const row = get("SELECT envelope FROM credentials WHERE owner_id=? AND account_id=? AND kind='protocol'", who, id);
+      return row ? hash(row.envelope) : null;
+    },
     replaceProtocol(who, id, protocol, token) {
       return transaction(() => {
         this.set(who, id, 'protocol', JSON.stringify(protocol));

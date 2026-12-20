@@ -16,13 +16,14 @@ const owner=vi.hoisted(()=>({store:null}))
 vi.mock('@/request/unified.js', () => api)
 vi.mock('@/layout/account/index.vue', () => ({ default: { template: '<div>Local operations</div>' } }))
 vi.mock('@/layout/aside/index.vue', () => ({ default: { template: '<div>Legacy navigation</div>' } }))
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }), useRoute: () => ({ query: {}, meta: {} }) }))
+const routing=vi.hoisted(()=>({query:{},replace:vi.fn()}))
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn(), replace: routing.replace }), useRoute: () => ({ query: routing.query, meta: {} }) }))
 vi.mock('@/perm/perm.js', () => ({ hasPerm: () => true }))
 vi.mock('@/store/user.js', async () => {const {reactive}=await import('vue');owner.store=reactive({user:{email:'owner@test',account:{accountId:1,email:'owner@test'}}});return {useUserStore:()=>owner.store}})
 vi.mock('@/store/setting.js', () => ({ useSettingStore: () => ({lang:'zh',settings:{}}) }))
 
 const wrappers = []
-beforeEach(()=>{api.request.mockReset();owner.store.user.email='owner@test'})
+beforeEach(()=>{api.request.mockReset();owner.store.user.email='owner@test';routing.query={};routing.replace.mockClear()})
 function render(component, options = {}) {
   const pinia = createPinia(); setActivePinia(pinia)
   session.advance(); session.authenticated = true
@@ -436,6 +437,43 @@ describe('external binding', () => {
     await w.get('[data-reauth="1"]').trigger('click');await w.get('input[type="password"]').setValue('old-owner-secret')
     owner.store.user.email='next-owner@test';await flushPromises()
     expect(w.find('input[type="password"]').exists()).toBe(false)
+  })
+  it('discards OAuth hints after display and never trusts them as a successful sync',async()=>{
+    api.request.mockResolvedValue({accounts:[account]})
+    for(const hint of ['refused','cancelled','attention','active','private-reason']){
+      routing.query={externalOAuth:hint,health:'attention'}
+      const w=render(Binding);await flushPromises()
+      if(hint==='refused')expect(w.get('[role="alert"]').text()).toContain('收发登录未通过')
+      if(hint==='cancelled')expect(w.text()).toContain('官方授权未完成')
+      if(hint==='attention')expect(w.text()).toContain('请核对下方邮箱')
+      expect(w.text()).not.toContain('private-reason')
+      expect(w.get('.summary').text()).not.toContain('已同步')
+      expect(routing.replace).toHaveBeenCalledWith(expect.objectContaining({query:{health:'attention'}}))
+    }
+  })
+  it('distinguishes a rejected replacement from a later sync failure and never retries the password',async()=>{
+    api.request.mockResolvedValue({accounts:[account]})
+    const w=render(Binding);await flushPromises()
+    await w.get('[data-reauth="1"]').trigger('click')
+    const refused={response:{data:{error:{code:'AUTH_REQUIRED'}}}}
+    api.request.mockRejectedValueOnce(refused)
+    await w.get('input[type="password"]').setValue('private')
+    await w.get('form').trigger('submit');await flushPromises()
+    expect(w.get('[role="alert"]').text()).toContain('本次未替换原配置')
+    expect(w.get('input[type="password"]').element.value).toBe('')
+    expect(api.request.mock.calls.some(([path])=>path.endsWith('/connect'))).toBe(false)
+    api.request.mockResolvedValueOnce({account:{...account,status:'pending'}}).mockRejectedValueOnce(refused)
+    await w.get('input[type="password"]').setValue('correct')
+    await w.get('form').trigger('submit');await flushPromises()
+    expect(w.get('[role="alert"]').text()).toContain('已保存')
+    expect(w.get('[role="alert"]').text()).not.toContain('未替换')
+    expect(api.request.mock.calls.filter(([path])=>path.endsWith('/credentials'))).toHaveLength(2)
+  })
+  it('requires explicit resume before reauthorizing a paused mailbox',async()=>{
+    api.request.mockResolvedValue({accounts:[{...account,status:'paused'}]})
+    const w=render(Binding);await flushPromises()
+    expect(w.get('[data-reauth="1"]').element.disabled).toBe(true)
+    expect(w.text()).toContain('恢复并验证')
   })
   it('offers password re-auth without persisting credentials or declaring pending connected', async () => {
     api.request.mockResolvedValue({accounts:[account]})

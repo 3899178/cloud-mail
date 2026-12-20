@@ -19,7 +19,8 @@ test('PKCE is encrypted server-side, state is tenant-bound/expiring/one-time, re
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => server.close());
   // Only dependency-injected transport redirects fixture traffic; production URLs remain fixed.
-  const oauth = module.createOAuth({ store, clock: options.clock, clients: { gmail: { clientId: 'own-client', clientSecret: 'private-client-secret', redirectUri: 'https://mail.example.test/oauth/gmail' } }, fetcher: (url, init) => fetch(`http://127.0.0.1:${server.address().port}/token`, init) });
+  const oauth = module.createOAuth({ store, clock: options.clock, verify: async candidate => assert.equal(candidate.accessToken, 'access-one'),
+    clients: { gmail: { clientId: 'own-client', clientSecret: 'private-client-secret', redirectUri: 'https://mail.example.test/oauth/gmail' } }, fetcher: (url, init) => fetch(`http://127.0.0.1:${server.address().port}/token`, init) });
   const start = await oauth.start(owner, 'google'); const url = new URL(start.authorizationUrl); const state = url.searchParams.get('state'); challenge = url.searchParams.get('code_challenge');
   assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
   assert.equal(start.codeVerifier, undefined);

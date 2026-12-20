@@ -99,7 +99,7 @@ test('OAuth exchange/refresh cannot write through a concurrent pause or credenti
 });
 test('credential replacement closes admission during drain and only the new generation writes', async t => {
   const started = deferred(); const finish = deferred(); let sends = 0;
-  const registry = { async invalidate() { started.resolve(); await finish.promise; }, async open() { sends++; return { send: async () => ({ accepted: true }), close: async () => {} }; } };
+  const registry = { async verifyCredentials() {}, async invalidate() { started.resolve(); await finish.promise; }, async open() { sends++; return { send: async () => ({ accepted: true }), close: async () => {} }; } };
   const { a, store, request } = await setup(t, registry);
   const replacing = request(`/v1/accounts/${a.id}/credentials`, 'PUT', { password: 'new-secret', config: { imap: { host: 'mail.example.test', port: 993, secure: true }, smtp: { host: 'mail.example.test', port: 465, secure: true } } }); await started.promise;
   const late = await request('/v1/send', 'POST', { accountId: a.id, kind: 'send', message: { to: ['target@example.test'], text: 'late' } });
@@ -126,7 +126,7 @@ test('download is bounded/backpressured, rejects a third active transfer, and ca
 });
 
 test('OAuth intent, cancellation, and failed exchange preserve an active Gmail password binding', async t => {
-  const { store, app, request } = await setup(t, { async invalidate() {} });
+  const { store, app, request } = await setup(t, { async verifyCredentials() {}, async invalidate() {} });
   const a = store.accounts.create(owner, { id: 'google-active', provider: 'gmail', address: 'fixture@example.test' });
   const path = '/v1/accounts/' + a.id;
   const password = JSON.stringify({ authType: 'password', password: 'fixture-only' });
@@ -134,7 +134,7 @@ test('OAuth intent, cancellation, and failed exchange preserve an active Gmail p
   store.accounts.setStatus(owner, a.id, 'active');
   let success = false;
   app.services.oauth = createOAuth({
-    store, lifecycle: app.services.lifecycle,
+    store, lifecycle: app.services.lifecycle, verify: async () => {},
     clients: { gmail: { clientId: 'test', clientSecret: 'fixture', redirectUri: 'https://mail.example.test/callback' } },
     fetcher: async () => success
       ? Response.json({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600 })
@@ -177,7 +177,7 @@ test('new OAuth consent supersedes an older exchange and refresh for the same ac
   const refresh = deferred();
   const exchange = deferred();
   const oauth = createOAuth({
-    store, clock: options.clock,
+    store, clock: options.clock, verify: async () => {},
     clients: { gmail: { clientId: 'test', clientSecret: 'fixture', redirectUri: 'https://mail.example.test/callback' } },
     fetcher: async (_, init) => {
       const form = new URLSearchParams(init.body);

@@ -258,6 +258,25 @@ it('checks current owner status before accepting cached browser or bearer sessio
  expect(calls).toBe(0);
 });
 
+it('returns from a declined, failed or uncertain OAuth login without exposing secrets or retrying', async () => {
+ env.MAIL_SYNC_GATEWAY_KEY = '07'.repeat(32);
+ env.MAIL_SYNC_URL = 'https://sync.example.test';
+ let attempts = 0;
+ const callback = origin + '/external/oauth/google/callback?state=private-state&code=private-code';
+ for (const [code, result] of [['cancel', 'cancelled'], ['AUTH_REQUIRED', 'refused'], ['SYNC_FAILED', 'refused'], ['BUSY', 'attention']]) {
+   env.MAIL_SYNC = { fetch: async request => {
+     if (new URL(request.url).pathname === '/v1/oauth/resolve') return Response.json({ ownerId: '2', accountId: 'fixture', provider: 'gmail' });
+     attempts++;
+     return Response.json({error:{code}}, {status: 401});
+   } };
+   const response = await app.request(callback + (code==='cancel' ? '&error=private-reason' : ''), {}, env);
+   expect(response.status).toBe(303);
+   expect(response.headers.get('location')).toBe('/settings?externalOAuth=' + result);
+   expect(response.headers.get('referrer-policy')).toBe('no-referrer');
+   expect(response.headers.get('cache-control')).toBe('no-store');
+ }
+ expect(attempts).toBe(3);
+});
 it('stops an in-flight OAuth binding when its resolved owner is no longer active', async () => {
  env.MAIL_SYNC_GATEWAY_KEY = '07'.repeat(32);
  env.MAIL_SYNC_URL = 'https://sync.example.test';

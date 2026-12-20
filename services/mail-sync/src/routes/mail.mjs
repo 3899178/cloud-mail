@@ -5,7 +5,7 @@ function json(c) {
   try { const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(c.get('body'))); if (!value || typeof value !== 'object' || Array.isArray(value)) fail('INVALID_INPUT'); return value; } catch { fail('INVALID_INPUT'); }
 }
 function protocol(provider, address, credentials) {
-  if (!credentials || typeof credentials !== 'object') fail('INVALID_INPUT');
+  if (provider === 'proton' || !credentials || typeof credentials !== 'object') fail('INVALID_INPUT');
   const authType = credentials.authType === 'oauth' ? 'oauth' : 'password';
   if (provider === 'outlook' && authType !== 'oauth') fail('INVALID_INPUT');
   if (authType === 'oauth' && !['gmail', 'outlook'].includes(provider)) fail('INVALID_INPUT');
@@ -29,10 +29,29 @@ export function mountMailRoutes(app, { store, service, callbackGatewayOwner = 'o
     if (value.authType === 'oauth') {
       return service.lifecycle.run(owner(c), account.id, () => c.json({ account }));
     }
-    return service.lifecycle.transition(owner(c), account.id, { commit: async () => {
-      try { await service.uploads.clearAccount(owner(c), account.id); }
-      finally { await service.registry.invalidate(owner(c), account.id); }
-      return c.json({ account: store.credentials.replaceProtocol(owner(c), account.id, value) });
+    const who = owner(c);
+    const version = store.credentials.protocolVersion(who, account.id);
+    const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(45000)]);
+    const validated = await service.lifecycle.run(who, account.id, async lease => {
+      await service.limits.reconnect(() => service.registry.verifyCredentials({
+        account, protocol: value, signal: lease.signal,
+      }), lease.signal);
+      return lease;
+    }, { signal });
+    // Release the validation lease before draining other work. No await between
+    // checking its generation and closing admission to competing changes.
+    const check = () => {
+      if (signal.aborted || store.owners.suspended(who) || store.accounts.get(who, account.id).status === 'paused' ||
+          store.credentials.protocolVersion(who, account.id) !== version) fail('BUSY');
+    };
+    if (!validated.current()) fail('BUSY');
+    check();
+    return service.lifecycle.transition(who, account.id, { commit: async () => {
+      check();
+      try { await service.uploads.clearAccount(who, account.id); }
+      finally { await service.registry.invalidate(who, account.id); }
+      check();
+      return c.json({ account: store.credentials.replaceProtocol(who, account.id, value) });
     } });
   });
   app.post('/v1/accounts/:id/connect', async c => {
@@ -80,7 +99,7 @@ export function mountMailRoutes(app, { store, service, callbackGatewayOwner = 'o
       const { accountId } = await service.oauth.complete(owner(c), body); lease.check(); await service.registry.invalidate(owner(c), accountId); lease.check();
       store.accounts.setStatus(owner(c), accountId, 'pending');
       return c.json({ account: await service.engine.syncAccount({ ownerId: owner(c), accountId, signal: c.req.raw.signal }) });
-    });
+    }, { signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(50000)]) });
   });
   app.get('/v1/messages/:ref/attachments/:id', async c => {
     const message = store.messages.get(owner(c), c.req.param('ref')); const a = message.attachments.find(a => a.id === c.req.param('id')); if (!a) fail('NOT_FOUND');

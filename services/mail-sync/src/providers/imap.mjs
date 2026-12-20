@@ -217,26 +217,42 @@ export async function createImapSession({ account, config, auth, signal, endpoin
         if (!await client.messageMove(location.remoteId, trash.path, { uid: true })) fail('SYNC_FAILED');
       });
     },
+    verifySmtp(signal) {
+      return withSmtp(signal, true, transport => transport.verify());
+    },
     async send(message, { signal: sendSignal } = {}) {
-      const smtp = await endpointResolver(config.smtp); const authValue = await auth();
-      let smtpSocket;
-      const abortSend = () => smtpSocket?.destroy(); sendSignal?.throwIfAborted(); sendSignal?.addEventListener('abort', abortSend, { once: true });
-      const transport = createTransport({ host: smtp.host, port: smtp.port, secure: config.smtp.secure, requireTLS: config.smtp.requireTLS, tls: { ...tlsOptions, servername: smtp.servername, minVersion: 'TLSv1.2' }, auth: authValue.accessToken ? { type: 'OAuth2', user: authValue.user, accessToken: authValue.accessToken } : authValue, logger: false, debug: false, connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000, disableFileAccess: true, disableUrlAccess: true,
-        getSocket(options, callback) {
-          let handedOver = false;
-          smtpSocket = connect({ host: smtp.host, port: smtp.port, signal: sendSignal });
-          smtpSocket.setTimeout(15000, () => smtpSocket.destroy());
-          smtpSocket.once('error', error => { if (!handedOver) { handedOver = true; callback(error); } });
-          smtpSocket.once('connect', () => { if (!handedOver) { handedOver = true; callback(null, { connection: smtpSocket }); } });
-        },
-      });
-      try {
+      return withSmtp(sendSignal, false, async transport => {
         const result = await transport.sendMail({ ...message, disableFileAccess: true, disableUrlAccess: true });
         if (!result.accepted?.length || result.rejected?.length) fail('SEND_UNCERTAIN');
         return { accepted: true };
-      } finally { sendSignal?.removeEventListener('abort', abortSend); smtpSocket?.destroy(); transport.close(); }
+      });
     },
     async idle() { if (client.usable) { await client.mailboxOpen('INBOX'); watching = true; } },
     async close() { watching = false; client.close(); },
   };
+  async function withSmtp(signal, forceAuth, task) {
+    signal?.throwIfAborted();
+    const smtp = await endpointResolver(config.smtp);
+    const authValue = await auth();
+    signal?.throwIfAborted();
+    let smtpSocket;
+    const abort = () => smtpSocket?.destroy();
+    const transport = createTransport({
+      host: smtp.host, port: smtp.port, secure: config.smtp.secure, requireTLS: config.smtp.requireTLS,
+      tls: { ...tlsOptions, servername: smtp.servername, minVersion: 'TLSv1.2' },
+      auth: authValue.accessToken ? { type: 'OAuth2', user: authValue.user, accessToken: authValue.accessToken } : authValue,
+      forceAuth, logger: false, debug: false, connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000,
+      disableFileAccess: true, disableUrlAccess: true,
+      getSocket(options, callback) {
+        let handedOver = false;
+        smtpSocket = connect({ host: smtp.host, port: smtp.port, signal });
+        smtpSocket.setTimeout(15000, () => smtpSocket.destroy());
+        smtpSocket.once('error', error => { if (!handedOver) { handedOver = true; callback(error); } });
+        smtpSocket.once('connect', () => { if (!handedOver) { handedOver = true; callback(null, { connection: smtpSocket }); } });
+      },
+    });
+    signal?.addEventListener('abort', abort, { once: true });
+    try { return await task(transport); }
+    finally { signal?.removeEventListener('abort', abort); smtpSocket?.destroy(); transport.close(); }
+  }
 }

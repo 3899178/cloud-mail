@@ -1,5 +1,6 @@
 import { fail } from '../../../../shared/unified-mail/index.mjs';
 import { createImapSession, mailConfig } from './imap.mjs';
+import { providerCode } from './errors.mjs';
 
 export function createProviderRegistry({ store, oauth, adapters = {}, onChange = () => {}, sessionFactory = createImapSession }) {
   const sessions = new Map(); const tails = new Map(); const idle = new Set();
@@ -7,6 +8,29 @@ export function createProviderRegistry({ store, oauth, adapters = {}, onChange =
     const key = JSON.stringify([ownerId, accountId]); const existing = sessions.get(key); sessions.delete(key); idle.delete(key); await existing?.close();
   }
   return {
+    // A pooled connection authenticates the previous credentials, never the candidate.
+    async verifyCredentials({ account, protocol, accessToken, signal }) {
+      if (account.provider === 'proton') fail('INVALID_INPUT');
+      const config = mailConfig(account.provider, protocol.config);
+      const auth = async () => accessToken
+        ? { user: account.address, accessToken }
+        : { user: protocol.user || account.address, pass: protocol.password };
+      let candidate;
+      try {
+        signal.throwIfAborted();
+        candidate = await sessionFactory({ account, config, auth, signal });
+        signal.throwIfAborted();
+        if (!await candidate.verifySmtp(signal)) fail('SYNC_FAILED');
+        signal.throwIfAborted();
+      } catch (error) {
+        if (signal.aborted) fail('BUSY');
+        if (error?.code === 'INVALID_INPUT') fail('INVALID_INPUT');
+        const code = providerCode(error);
+        fail(['AUTH_REQUIRED', 'RATE_LIMITED'].includes(code) ? code : 'SYNC_FAILED');
+      } finally {
+        await candidate?.close();
+      }
+    },
     async open({ ownerId, account, signal }) {
       const key = JSON.stringify([ownerId, account.id]);
       const previous = tails.get(key) || Promise.resolve(); let release;

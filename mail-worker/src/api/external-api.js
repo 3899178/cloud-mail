@@ -13,7 +13,10 @@ for (const action of ['connect', 'pause', 'resume', 'oauth/start', 'proton/start
 for (const [name, provider] of [['google', 'gmail'], ['microsoft', 'outlook']]) app.get('/external/oauth/' + name + '/callback', async c => {
   const state = c.req.query('state'),
     code = c.req.query('code');
-  if (!state || !code || c.req.query('error')) fail('AUTH_REQUIRED');
+  c.header('Cache-Control', 'no-store');
+  c.header('Referrer-Policy', 'no-referrer');
+  if (c.req.query('error')) return c.redirect('/settings?externalOAuth=cancelled', 303);
+  if (!state || !code) fail('AUTH_REQUIRED');
   const resolved = await syncRequest(c, {
     path: '/v1/oauth/resolve',
     method: 'POST',
@@ -24,18 +27,23 @@ for (const [name, provider] of [['google', 'gmail'], ['microsoft', 'outlook']]) 
   });
   const identity = parseJson(await boundedBody(resolved));
   if (identity.provider !== provider || !(await activeOwner(c, identity.ownerId))) fail('UNAUTHORIZED');
-  const response = await syncRequest(c, {
-    path: '/v1/oauth/complete',
-    method: 'POST',
-    ownerId: identity.ownerId,
-    body: jsonBytes({
-      state,
-      code
-    })
-  });
+  let response;
+  try {
+    response = await syncRequest(c, {
+      path: '/v1/oauth/complete',
+      method: 'POST',
+      ownerId: identity.ownerId,
+      body: jsonBytes({ state, code })
+    });
+  } catch (error) {
+    // Never echo the provider's URL, state, code or mailbox identity.
+    if (['AUTH_REQUIRED', 'SYNC_FAILED'].includes(error.code)) return c.redirect('/settings?externalOAuth=refused', 303);
+    if (['BUSY', 'SYNC_UNAVAILABLE', 'RATE_LIMITED', 'INVALID_TRANSITION'].includes(error.code)) {
+      return c.redirect('/settings?externalOAuth=attention', 303);
+    }
+    throw error;
+  }
   const data = parseJson(await boundedBody(response));
-  c.header('Cache-Control', 'no-store');
-  c.header('Referrer-Policy', 'no-referrer');
   // No tokens/state in redirect or browser storage. UI reads actual account status on return.
   return c.redirect('/settings?externalOAuth=' + encodeURIComponent(data.account?.status === 'active' ? 'active' : 'attention'), 303);
 });

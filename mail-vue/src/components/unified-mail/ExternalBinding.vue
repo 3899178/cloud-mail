@@ -54,7 +54,7 @@
           <p v-if="account.health?.nextRetryAt">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}</p>
           <p v-if="account.health?.lastFailureAt">上次失败 {{absolute(account.health.lastFailureAt)}} · 连续失败 {{account.health.failureCount}} 次</p>
           <div class="actions">
-            <button :disabled="locked(account)" :data-reauth="account.id" @click="begin(account)">重新授权 / 更新凭据</button>
+            <button :disabled="locked(account) || account.status==='paused'" :data-reauth="account.id" @click="begin(account)">重新授权 / 更新凭据</button>
             <button :disabled="locked(account) || account.status==='needs-auth'" @click="act(account,account.status==='paused'?'resume':'connect')">{{account.status==='paused'?'恢复并验证':account.health?.pendingMessageCount?'重试收录超限邮件':'连接 / 重试同步'}}</button>
             <button :disabled="locked(account) || account.status==='paused'" @click="act(account,'pause')">暂停</button>
             <button :disabled="locked(account)" @click="removing=account.id">解绑</button>
@@ -105,7 +105,7 @@ function changeProvider(){
 }
 function close(){generation++;opened.value=false;editing.value=null;challenge.value=null;Object.assign(form,defaults());busy.value=false}
 function begin(account){
-  if(busy.value || (account && locked(account)))return
+  if(busy.value || (account && (locked(account) || account.status==='paused')))return
   nextTick(()=>bindingForm.value?.scrollIntoView?.({block:'nearest'}))
   close();error.value='';notice.value='';opened.value=true;if(account){editing.value=account;form.provider=account.provider;form.address=account.address;changeProvider()}}
 watch(()=>owner.user.email,()=>{
@@ -135,10 +135,16 @@ async function submit(){
   const current=()=>lease.current()&&run===generation&&!disposed
   const check=()=>{lease.assertCurrent();if(!current())throw Object.assign(new Error(),{code:'STALE_SESSION'})}
   busy.value=true;error.value='';notice.value=''
+  let replacing=false, saved=false
   try{
     let account=editing.value
     if(!account){const data=await request('/external/accounts',{method:'POST',body:{provider,address:form.address,...(provider==='proton'?{}:{credentials:credentials()})},signal:lease.signal});check();account=data.account;editing.value=account}
-    else if(provider!=='proton' && authType!=='oauth'){await request(`/external/accounts/${encodeURIComponent(account.id)}/credentials`,{method:'PUT',body:credentials(),signal:lease.signal});check()}
+    else if(provider!=='proton' && authType!=='oauth'){
+      replacing=true
+      await request(`/external/accounts/${encodeURIComponent(account.id)}/credentials`,{method:'PUT',body:credentials(),signal:lease.signal})
+      check()
+      saved=true
+    }
     if(provider==='proton'){
       const body=challenge.value?{state:challenge.value.state,...(challenge.value.step==='totp'?{code:form.code}:{mailboxPassword:form.mailboxPassword})}:{password:form.password,...(form.mailboxPassword?{mailboxPassword:form.mailboxPassword}:{})}
       const result=await request(`/external/accounts/${encodeURIComponent(account.id)}/proton/${challenge.value?'complete':'start'}`,{method:'POST',body,signal:lease.signal});check();form.password='';form.mailboxPassword='';form.code=''
@@ -157,7 +163,21 @@ async function submit(){
     const data=await request(`/external/accounts/${encodeURIComponent(account.id)}/connect`,{method:'POST',signal:lease.signal});check()
     notice.value=actionResult(data.account)
     close();await store.loadAccounts()
-  }catch(e){if(current()&&!stale(e)){error.value=bindingError(safeCode(e));clearSecrets()}}
+  }catch(e){
+    if(current()&&!stale(e)){
+      const code=safeCode(e)
+      clearSecrets()
+      if(saved){
+        close()
+        error.value='新配置已保存，同步结果待确认。请刷新账号状态。'
+        await store.loadAccounts()
+      }else if(replacing && code==='AUTH_REQUIRED'){
+        error.value='收信或发信登录未通过，本次未替换原配置。请核对授权码和登录用户名。'
+      }else if(replacing && code==='SYNC_FAILED'){
+        error.value='未能验证收发连接，本次未替换原配置。请核对服务器设置或稍后再试。'
+      }else error.value=bindingError(code)
+    }
+  }
   finally{if(current())busy.value=false}
 }
 async function act(account,action){
@@ -183,7 +203,16 @@ async function act(account,action){
     if(current()&&!stale(e))results.set(id,bindingError(safeCode(e)))
   }finally{if(current())working.delete(id)}
 }
-onMounted(()=>{if(!store.accountsLoading)store.loadAccounts()})
+onMounted(()=>{
+  if(!store.accountsLoading)store.loadAccounts()
+  const {externalOAuth,...query}=route.query
+  if(!externalOAuth)return
+  // URL parameters are hints only. The account list is authoritative.
+  if(externalOAuth==='cancelled')notice.value='官方授权未完成。如需继续，请重新发起授权。'
+  if(externalOAuth==='refused')error.value='官方授权或收发登录未通过。请核对登录账号和邮箱权限后重新授权。'
+  if(externalOAuth==='attention')notice.value='请核对下方邮箱的同步状态。请勿刷新或重复打开授权回调链接。'
+  router.replace({query,hash:route.hash})
+})
 onBeforeUnmount(()=>{disposed=true;close()})
 defineExpose({begin})
 </script>

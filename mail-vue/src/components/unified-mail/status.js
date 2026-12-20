@@ -45,6 +45,7 @@ export function diagnosis(a, observedAt) {
 const bindingErrors = new Map(Object.entries({
   AUTH_REQUIRED:'需要重新授权。请核对邮箱地址和授权方式。',
   INVALID_INPUT:'请核对邮箱地址、服务器设置和授权方式。',
+  INVALID_TRANSITION:'请刷新邮箱状态，已暂停的邮箱需先恢复并验证。',
   INVALID_AUTHORIZATION_URL:'授权地址未通过校验，已阻止跳转。',
   PROVIDER_TIMEOUT:'邮件服务响应超时。请刷新连接状态，暂时无需更换密码。',
   PROVIDER_UNAVAILABLE:'邮件服务暂不可用，请稍后再试。',

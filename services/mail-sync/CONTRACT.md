@@ -172,6 +172,8 @@ Safe persisted error codes now additionally admit `RESYNC_REQUIRED` and `CAPACIT
 
 ### OAuth ownership and callback contract
 
+The service supplies a required `verify({account,protocol,accessToken,signal})` callback to `createOAuth`. After exchanging the code, `complete` probes the configured account with the new token. It writes the token only after IMAP login and SMTP verification succeed. A missing verifier fails closed. The service consumes each state once even if verification fails. A fresh authorization attempt needs a new state.
+
 `createOAuth({store,clients={},clock=Date.now,fetcher=fetch})` in `src/providers/oauth.mjs` returns `start(ownerId,accountId)`, `resolve(state)`, `complete(ownerId,{state,code})`, `auth(ownerId,accountId)`. `clients.gmail/outlook = {clientId,clientSecret,redirectUri}` must be the operator's own registered applications. Only the production entry reads `MAIL_SYNC_GOOGLE_CLIENT_ID|CLIENT_SECRET|REDIRECT_URI` and `MAIL_SYNC_MICROSOFT_CLIENT_ID|CLIENT_SECRET|REDIRECT_URI`. Redirect URI must be operator-configured HTTPS; it is not accepted from the browser. Official Google/Microsoft authorization-code and refresh endpoints use S256 PKCE, random server-held state, a 15-second timeout and <=32KiB token response. Tokens/refresh rotations are vault-encrypted. Parallel refreshes for the same account coalesce. `complete` stores tokens but does not declare an account active; the account must authenticate and synchronize afterward. OAuth registration, Gmail restricted-scope verification and Microsoft tenant permissions remain operator/live prerequisites.
 
 The future Worker callback may have **no same-browser session cookie**. It must follow this precise server-to-server flow:
@@ -188,7 +190,7 @@ All request JSON is parsed from the exact already-verified bounded body; existin
 | Method/path | Request | Success |
 | --- | --- | --- |
 | POST `/v1/accounts` | `{provider,address,credentials?}` | 201 `{account}` pending |
-| PUT `/v1/accounts/:id/credentials` | `{authType?:'password'|'oauth',user?,password?,config?}` | `{account}` pending |
+| PUT `/v1/accounts/:id/credentials` | `{authType?:'password'|'oauth',user?,password?,config?}` | Verified password replacement returns `{account}` pending. Legacy OAuth intent returns the existing account unchanged. |
 | POST `/v1/accounts/:id/connect` | empty body allowed | `{account}` observed sync status |
 | POST `/v1/accounts/:id/pause` | empty body allowed | `{account}` paused; abort/wait work, close session |
 | POST `/v1/accounts/:id/resume` | empty body allowed | `{account}` observed sync status |
@@ -203,6 +205,8 @@ All request JSON is parsed from the exact already-verified bounded body; existin
 | GET `/v1/operations` | empty body | `{operations}` last 100, owned |
 
 The account `credentials` object has the same shape as PUT credentials and is write-only. Provider configuration and credential values never appear in returned DTOs. `ownerId` in any browser JSON has no effect. Existing source refs, exact query/body-bound assertions and BINARY cursors are unchanged.
+
+An existing password binding is updated through a fresh, unpooled connection under the reconnect limit. Both IMAP and SMTP must accept the candidate. The probe submits no message and checks no sender policy. It uses the same pinned TLS endpoints as normal operation. Failed probes leave stored credentials, existing sessions, uploads and checkpoints intact. Resume paused accounts explicitly first. A successful update still requires `/connect` for a completed synchronization. An interrupted response may follow a successful write, so refresh status before resubmitting. Initial account creation retains its existing pending flow. Proton uses its dedicated flow.
 
 `createActions({store,registry,limits?})` in `src/send/actions.mjs` exposes `execute(...)`, `stopAccount(ownerId,accountId)`, `close()`, and `resume({ownerId,operationId})` (always refuses `INVALID_TRANSITION` after owned lookup; never resends). Execution creates the durable ledger before source work. Sender identity is forced to the owned account address. Reply uses preserved source Message-ID when valid; reply/forward require an owned source ref. Recipients are validated arrays (<=20 each); optional attachment IDs must exist on that same owned source message and are streamed as original bytes. Provider errors after possible SMTP submission become `uncertain/SEND_UNCERTAIN` unless a definitive rejection is known. A source mutation succeeds only after its adapter confirms; flags update locally afterward. Interrupting a possibly submitted send is uncertain.
 

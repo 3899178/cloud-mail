@@ -13,7 +13,7 @@ async function boundedJson(response) {
   for await (const chunk of response.body) { bytes += chunk.byteLength; if (bytes > 32768) fail('AUTH_REQUIRED'); chunks.push(chunk); }
   try { return JSON.parse(Buffer.concat(chunks).toString()); } catch { fail('AUTH_REQUIRED'); }
 }
-export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = fetch, lifecycle = createAccountLifecycle({ store }) }) {
+export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = fetch, lifecycle = createAccountLifecycle({ store }), verify }) {
   const refreshing = new Map();
   const exchanging = new Map();
   function config(provider) {
@@ -50,7 +50,8 @@ export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = f
     async complete(ownerId, { state, code }, lease) {
       text(code, 8192);
       const { accountId, value } = store.oauthStates.consume(ownerId, state);
-      if (store.accounts.get(ownerId, accountId).provider !== value.provider) fail('UNAUTHORIZED');
+      const account = store.accounts.get(ownerId, accountId);
+      if (account.provider !== value.provider) fail('UNAUTHORIZED');
       const key = JSON.stringify([ownerId, accountId]);
       const attempt = Symbol();
       exchanging.set(key, attempt);
@@ -58,7 +59,13 @@ export function createOAuth({ store, clients = {}, clock = Date.now, fetcher = f
         const token = await exchange(value.provider, { grant_type: 'authorization_code', code, code_verifier: value.verifier, redirect_uri: value.redirectUri }, {}, lease.signal);
         lease.check();
         if (exchanging.get(key) !== attempt) fail('UNAUTHORIZED');
-        store.credentials.replaceProtocol(ownerId, accountId, { authType: 'oauth', config: mailConfig(value.provider) }, token);
+        const protocol = { authType: 'oauth', config: mailConfig(value.provider) };
+        if (!verify) fail('PROVIDER_UNAVAILABLE');
+        await verify({ account, protocol, accessToken: token.accessToken, signal: lease.signal });
+        lease.check();
+        if (exchanging.get(key) !== attempt) fail('UNAUTHORIZED');
+        if (store.accounts.get(ownerId, accountId).status === 'paused') fail('INVALID_TRANSITION');
+        store.credentials.replaceProtocol(ownerId, accountId, protocol, token);
         return { accountId };
       } finally {
         if (exchanging.get(key) === attempt) exchanging.delete(key);
