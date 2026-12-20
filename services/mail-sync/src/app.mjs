@@ -66,8 +66,37 @@ export function createSyncApp({ store, gatewayKey, clock = Date.now, registry, c
       consumeNonce: (ownerId, nonce, exp) => store.assertions.consume(ownerId, nonce, exp) });
     c.set('ownerId', claims.ownerId);
     c.set('body', body);
+    if (!(c.req.method === 'POST' && c.req.path === '/v1/owner/state') &&
+        store.owners.suspended(claims.ownerId)) fail('UNAUTHORIZED');
     await next();
   });
+  const changingOwners = new Set();
+  app.post('/v1/owner/state', async c => {
+    const who = c.get('ownerId');
+    let input;
+    try { input = JSON.parse(new TextDecoder('utf-8', { fatal:true }).decode(c.get('body'))); }
+    catch { fail('INVALID_INPUT'); }
+    if (!input || Object.keys(input).sort().join(',') !== 'revision,suspended') fail('INVALID_INPUT');
+    if (changingOwners.has(who)) fail('BUSY');
+    changingOwners.add(who);
+    try {
+      if (!input.suspended && store.owners.suspended(who)) {
+        // Finish any interrupted shutdown before allowing work again.
+        await drain(who);
+      }
+      const state = store.owners.apply(who, input);
+      if (state.suspended) await drain(who);
+      return c.json(state);
+    } finally { changingOwners.delete(who); }
+  });
+  async function drain(who) {
+    const { accounts, transitioning } = await service.lifecycle.drainOwner(who);
+    for (const account of accounts) {
+      await service.registry.invalidate(who, account.id);
+      if (account.provider === 'proton') await service.proton.cancel(who, account.id);
+    }
+    if (transitioning) fail('BUSY');
+  }
   app.get('/v1/accounts', c => c.json({ accounts: store.accounts.list(c.get('ownerId')), observedAt: clock() }));
   app.get('/v1/accounts/:id', c => c.json({ account: store.accounts.get(c.get('ownerId'), c.req.param('id')) }));
   app.get('/v1/messages', c => {

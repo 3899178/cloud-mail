@@ -3,10 +3,12 @@ import userService from '../service/user-service';
 import result from '../model/result';
 import userContext from '../security/user-context';
 import accountService from '../service/account-service';
+import { flushOwnerSync, ownerSyncStatus } from '../service/owner-sync';
 
 app.delete('/user/delete', async (c) => {
-	await userService.physicsDelete(c, c.req.query());
-	return c.json(result.ok());
+	const params = c.req.query();
+	await userService.physicsDelete(c, params);
+	return c.json(result.ok(await flushOwnerSync(c, params.userIds.split(','))));
 });
 
 app.put('/user/setPwd', async (c) => {
@@ -15,8 +17,14 @@ app.put('/user/setPwd', async (c) => {
 });
 
 app.put('/user/setStatus', async (c) => {
-	await userService.setStatus(c, await c.req.json());
-	return c.json(result.ok());
+	const params = await c.req.json();
+	await userService.setStatus(c, params);
+	return c.json(result.ok(await flushOwnerSync(c, [params.userId])));
+});
+
+app.post('/user/retryOwnerSync', async (c) => {
+	await flushOwnerSync(c);
+	return c.json(result.ok(await ownerSyncStatus(c.env)));
 });
 
 app.put('/user/setType', async (c) => {
@@ -26,6 +34,7 @@ app.put('/user/setType', async (c) => {
 
 app.get('/user/list', async (c) => {
 	const data = await userService.list(c, c.req.query(), userContext.getUserId(c));
+	if (c.env.MAIL_SYNC_URL) data.ownerSync = await ownerSyncStatus(c.env, data.list);
 	return c.json(result.ok(data));
 });
 
@@ -40,8 +49,9 @@ app.put('/user/resetSendCount', async (c) => {
 });
 
 app.put('/user/restore', async (c) => {
-	await userService.restore(c, await c.req.json());
-	return c.json(result.ok());
+	const params = await c.req.json();
+	await userService.restore(c, params);
+	return c.json(result.ok(await flushOwnerSync(c, [params.userId])));
 });
 
 app.get('/user/allAccount', async (c) => {

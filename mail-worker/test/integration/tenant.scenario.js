@@ -301,3 +301,55 @@ it('keeps native polling across a profile outage and stops it after the cookie s
   expect(session.authenticated).toBe(false);
   expect((await poll()).status).toBe(401);
 });
+
+it('suspends background access after a site ban and restores only the intended owner', async () => {
+  await fixture();
+  connectSyncFixture();
+  const admin = {Authorization:'Bearer '+await auth(1)};
+  const member = {Authorization:'Bearer '+await auth(2)};
+  const ctx = {...env, admin:'u1@example.test', MAIL_SYNC:env.MAIL_SYNC, MAIL_SYNC_URL:env.MAIL_SYNC_URL};
+  const change = (status,headers=admin) => app.request(origin+'/user/setStatus',{
+    method:'PUT', headers:{...headers,Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({status,userId:2,ownerId:1})
+  },ctx).then(r=>r.json());
+  expect((await change(1,member)).code).toBe(403);
+  const calls=[];
+  const actual=env.MAIL_SYNC.fetch;
+  ctx.MAIL_SYNC={fetch:async signed=>{
+    calls.push(new URL(signed.url).pathname);
+    return actual(signed);
+  }};
+  const retry = (headers=admin) => app.request(origin+'/user/retryOwnerSync',{
+    method:'POST',headers:{...headers,Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({ownerId:1,suspended:false})
+  },ctx).then(r=>r.json());
+  const list = () => app.request(origin+'/user/list?num=1&size=10',{headers:admin},ctx).then(r=>r.json());
+  const online=ctx.MAIL_SYNC;
+  ctx.MAIL_SYNC={fetch:async()=>{ throw Error('simulated outage'); }};
+  expect(await change(1)).toMatchObject({code:200,data:{syncPending:true}});
+  expect((await request('/external/accounts',{headers:member})).status).toBe(401);
+  const waiting=(await list()).data;
+  expect(waiting.ownerSync.pending).toBe(1);
+  expect(waiting.list.find(row=>row.userId===2).ownerSyncPending).toBe(true);
+  expect(waiting.list.find(row=>row.userId===1).ownerSyncPending).toBe(false);
+  expect(waiting.list.some(row=>'password' in row || 'salt' in row)).toBe(false);
+  ctx.MAIL_SYNC=online;
+  const outsider = {Authorization:'Bearer '+await auth(1)};
+  const nonAdmin = {...ctx,admin:'other@example.test'};
+  expect((await (await app.request(origin+'/user/retryOwnerSync',{method:'POST',headers:outsider},nonAdmin)).json()).code).toBe(403);
+  const login=await request('/session/exchange',{method:'POST',headers:outsider});
+  const cookie=login.headers.get('Set-Cookie').split(';')[0];
+  expect((await retry({Cookie:cookie})).code).toBe(403);
+  expect(calls).toEqual([]);
+  expect(await retry({Cookie:cookie,'X-CSRF-Token':(await login.json()).data.csrfToken})).toMatchObject({code:200,data:{pending:0}});
+  expect(calls).toEqual(['/v1/owner/state']);
+  expect((await request('/external/accounts',{headers:outsider})).status).toBe(200);
+  // Check the sync service separately from the site's own login denial.
+  const {syncRequest}=await import('../../src/service/sync-gateway');
+  const probe=()=>syncRequest({env:ctx},{ownerId:'2',method:'GET',path:'/v1/accounts'});
+  await expect(probe()).rejects.toMatchObject({code:'UNAUTHORIZED'});
+  expect((await change(0,outsider)).data).toBeNull();
+  expect((await probe()).status).toBe(200);
+  expect((await list()).data.ownerSync.pending).toBe(0);
+  expect((await request('/external/accounts',{headers:{Authorization:'Bearer '+await auth(2)}})).status).toBe(200);
+});

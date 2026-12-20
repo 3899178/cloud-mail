@@ -6,6 +6,7 @@ import emailService from './service/email-service';
 import r2Service from './service/r2-service';
 import oauthService from './service/oauth-service';
 import analysisService from './service/analysis-service';
+import { flushOwnerSync } from './service/owner-sync';
 export default {
 	 async fetch(req, env, ctx) {
 
@@ -32,6 +33,7 @@ export default {
 	},
 	email: email,
 	async scheduled(c, env, ctx) {
+		if (env.MAIL_SYNC_URL) ctx.waitUntil(flushOwnerSync({ env }));
 		if (c.cron === '*/30 * * * *') {
 			await analysisService.refreshEchartsCache({ env })
 			return;

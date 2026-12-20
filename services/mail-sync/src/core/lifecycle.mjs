@@ -11,13 +11,14 @@ export function createAccountLifecycle({ store }) {
     return states.get(k);
   }
   function enter(who, id, { signal, allowPaused = false } = {}) {
+    if (store.owners.suspended(who)) fail('UNAUTHORIZED');
     const account = store.accounts.get(who, id); const s = state(who, id);
     if (s.blocked) fail('BUSY'); if (!allowPaused && account.status === 'paused') fail('INVALID_TRANSITION');
     const generation = s.generation; const controller = new AbortController(); let release;
     const entry = { controller, done: new Promise(resolve => { release = resolve; }) }; s.active.add(entry);
     const lease = {
       signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-      current: () => !s.blocked && s.generation === generation,
+      current: () => !s.blocked && s.generation === generation && !store.owners.suspended(who),
       check() { if (!this.current()) fail('BUSY'); this.signal.throwIfAborted(); },
       release() { if (s.active.delete(entry)) release(); },
     };
@@ -32,15 +33,38 @@ export function createAccountLifecycle({ store }) {
       return context.run(nested, async () => { try { lease.check(); return await task(lease); } finally { lease.release(); } });
     },
     transition(who, id, { begin = () => {}, commit }) {
+      if (store.owners.suspended(who)) fail('UNAUTHORIZED');
       store.accounts.get(who, id); const s = state(who, id); if (s.blocked) fail('BUSY');
       s.blocked = true; s.generation++;
       let began;
       try { began = begin(); } catch (error) { s.blocked = false; throw error; }
       const active = [...s.active]; for (const entry of active) entry.controller.abort();
       return (async () => {
-        try { await Promise.all(active.map(entry => entry.done)); return await commit(began); }
+        try {
+          await Promise.all(active.map(entry => entry.done));
+          if (store.owners.suspended(who)) fail('UNAUTHORIZED');
+          return await commit(began);
+        }
         finally { s.blocked = false; }
       })();
+    },
+    async drainOwner(who) {
+      const accounts = store.accounts.list(who);
+      const active = [];
+      let transitioning = false;
+      for (const { id } of accounts) {
+        const s = state(who, id);
+        s.generation++;
+        transitioning ||= s.blocked;
+        for (const entry of s.active) {
+          active.push(entry.done);
+          entry.controller.abort();
+        }
+      }
+      await Promise.all(active);
+      // The persisted suspension already prevents new work. A concurrent
+      // transition may still be closing a session, so require another ack.
+      return { accounts, transitioning };
     },
     async close() {
       const active = []; for (const s of states.values()) { s.blocked = true; s.generation++; for (const entry of s.active) { active.push(entry); entry.controller.abort(); } }

@@ -174,12 +174,12 @@ const deleteConfirm = () => {
     cancelButtonText: t('cancel'),
     type: 'warning'
   }).then(() => {
-    userDelete().then(() => {
+    userDelete().then(result => {
       session.reset();
       router.replace('/login');
       ElMessage({
-        message: t('delSuccessMsg'),
-        type: 'success',
+        message: t(result?.syncPending ? 'ownerSyncDeleted' : 'delSuccessMsg'),
+        type: result?.syncPending ? 'warning' : 'success',
         plain: true,
       })
     })

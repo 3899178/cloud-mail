@@ -13,6 +13,10 @@ export function userSetStatus(params) {
     return http.put('/user/setStatus', params)
 }
 
+export function retryOwnerSync() {
+    return http.post('/user/retryOwnerSync', {})
+}
+
 export function userSetType(params) {
     return http.put('/user/setType', params)
 }

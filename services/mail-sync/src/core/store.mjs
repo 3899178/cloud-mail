@@ -59,6 +59,31 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
     catch (e) { db.exec('ROLLBACK'); throw e; }
   };
   const owner = who => identifier(who);
+  const owners = {
+    suspended(who) {
+      owner(who);
+      return get('SELECT suspended FROM owner_state WHERE owner_id=?', who)?.suspended === 1;
+    },
+    apply(who, { revision, suspended }) {
+      owner(who);
+      integer(revision, 1);
+      if (typeof suspended !== 'boolean') fail('INVALID_INPUT');
+      return transaction(() => {
+        const prior = get('SELECT revision, suspended FROM owner_state WHERE owner_id=?', who);
+        if (prior && (prior.revision > revision ||
+          (prior.revision === revision && Boolean(prior.suspended) !== suspended))) fail('CONFLICT');
+        run(`INSERT INTO owner_state(owner_id, revision, suspended) VALUES(?,?,?)
+          ON CONFLICT(owner_id) DO UPDATE SET revision=excluded.revision, suspended=excluded.suspended`,
+          who, revision, Number(suspended));
+        if (suspended) {
+          run('DELETE FROM oauth_states WHERE owner_id=?', who);
+          run('DELETE FROM device_enrollments WHERE owner_id=?', who);
+          run('UPDATE devices SET revoked_at=? WHERE owner_id=? AND revoked_at IS NULL', clock(), who);
+        }
+        return { revision, suspended };
+      });
+    },
+  };
   function accountRow(who, id) {
     owner(who); identifier(id);
     const row = get(accountQuery + ' WHERE a.owner_id=? AND a.id=?', who, id);
@@ -108,6 +133,7 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       return all(`SELECT a.owner_id,a.id,a.status FROM accounts a
         LEFT JOIN sync_health h ON h.owner_id=a.owner_id AND h.account_id=a.id
         WHERE a.status IN ('active','connecting','error')
+        AND NOT EXISTS (SELECT 1 FROM owner_state o WHERE o.owner_id=a.owner_id AND o.suspended=1)
         AND (a.status<>'error' OR h.retry_at IS NULL OR h.retry_at<=?) ORDER BY a.owner_id,a.id`, clock())
         .map(r => ({ ownerId: r.owner_id, accountId: r.id, status: r.status }));
     },
@@ -374,5 +400,5 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
       });
     },
   };
-  return { accounts, credentials, messages, checkpoints, operations, devices, assertions, attachments, sources, oauthStates, close() { if (!closed) { statements.clear(); db.close(); vault.close(); closed = true; } } };
+  return { owners, accounts, credentials, messages, checkpoints, operations, devices, assertions, attachments, sources, oauthStates, close() { if (!closed) { statements.clear(); db.close(); vault.close(); closed = true; } } };
 }

@@ -2,6 +2,7 @@ import app from '../hono/hono';
 import userService from '../service/user-service';
 import result from '../model/result';
 import userContext from '../security/user-context';
+import { flushOwnerSync } from '../service/owner-sync';
 
 app.get('/my/loginUserInfo', async (c) => {
 	const user = await userService.loginUserInfo(c, userContext.getUserId(c));
@@ -14,8 +15,9 @@ app.put('/my/resetPassword', async (c) => {
 });
 
 app.delete('/my/delete', async (c) => {
-	await userService.delete(c, userContext.getUserId(c));
-	return c.json(result.ok());
+	const id = userContext.getUserId(c);
+	await userService.delete(c, id);
+	return c.json(result.ok(await flushOwnerSync(c, [id])));
 });
 
 

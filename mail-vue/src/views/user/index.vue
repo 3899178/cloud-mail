@@ -26,6 +26,7 @@
       <Icon class="icon" icon="uiw:delete" width="16" height="16" @click="delUser"/>
     </div>
     <el-scrollbar ref="scrollbarRef" class="scrollbar">
+      <OwnerSyncNotice :status="ownerSync" :can-retry="hasPerm('user:set-status')" @checked="checkedOwnerSync" />
       <div>
         <div class="loading" :class="tableLoading ? 'loading-show' : 'loading-hide'"
              :style="first ? 'background: transparent' : ''">
@@ -77,11 +78,14 @@
               {{ tzDayjs(props.row.createTime).format('YYYY-MM-DD HH:mm') }}
             </template>
           </el-table-column>
-          <el-table-column v-if="statusShow" min-width="60px" :label="$t('tabStatus')" prop="status">
+          <el-table-column v-if="statusShow" min-width="100px" :label="$t('tabStatus')" prop="status">
             <template #default="props">
               <el-tag disable-transitions v-if="props.row.isDel === 1" type="info">{{ $t('deleted') }}</el-tag>
               <el-tag disable-transitions v-else-if="props.row.status === 0" type="primary">{{ $t('active') }}</el-tag>
               <el-tag disable-transitions v-else-if="props.row.status === 1" type="danger">{{ $t('banned') }}</el-tag>
+              <small v-if="props.row.ownerSyncPending" class="sync-pending">
+                {{ t(props.row.isDel || props.row.status ? 'ownerSyncStop' : 'ownerSyncResume') }}
+              </small>
             </template>
           </el-table-column>
           <el-table-column v-if="typeShow" :label="$t('tabRole')" min-width="140" prop="type">
@@ -400,6 +404,8 @@ import {isEmail} from "@/utils/verify-utils.js";
 import {useRoleStore} from "@/store/role.js";
 import {useUserStore} from "@/store/user.js";
 import {useI18n} from 'vue-i18n';
+import {hasPerm} from '@/perm/perm.js'
+import OwnerSyncNotice from './OwnerSyncNotice.vue'
 
 defineOptions({
   name: 'user'
@@ -439,6 +445,8 @@ const detailsShow = ref(false);
 const layout = ref('prev, pager, next,  sizes, total')
 const pageSize = ref('')
 const users = ref([])
+const ownerSync = ref(null)
+let listRequest = 0
 const tableRef = ref({})
 const userDetails = ref({})
 const total = ref(0)
@@ -835,6 +843,24 @@ function resetSendCount(user) {
   });
 }
 
+function reportOwnerChange(result, successKey) {
+  const pending = result?.syncPending
+  ElMessage({
+    message: t(pending ? 'ownerSyncSaved' : successKey),
+    type: pending ? 'warning' : 'success',
+    plain: true
+  })
+  if (pending) ownerSync.value = {unavailable:true}
+}
+
+function checkedOwnerSync(status) {
+  ownerSync.value = status
+  if (!status.unavailable && status.pending === 0) {
+    ElMessage({message:t('ownerSyncDone'), type:'success', plain:true})
+  }
+  getUserList(false)
+}
+
 function delUser(user) {
   const rows = tableRef.value.getSelectionRows();
   const userIds = rows.map(row => row.userId);
@@ -846,12 +872,8 @@ function delUser(user) {
     cancelButtonText: t('cancel'),
     type: 'warning'
   }).then(() => {
-    userDelete(userIds).then(() => {
-      ElMessage({
-        message: t('delSuccessMsg'),
-        type: "success",
-        plain: true
-      })
+    userDelete(userIds).then(result => {
+      reportOwnerChange(result, 'delSuccessMsg')
       getUserList(true)
     })
   });
@@ -863,12 +885,8 @@ function delOneUser(user) {
     cancelButtonText: t('cancel'),
     type: 'warning'
   }).then(() => {
-    userDelete([user.userId]).then(() => {
-      ElMessage({
-        message: t('delSuccessMsg'),
-        type: "success",
-        plain: true
-      })
+    userDelete([user.userId]).then(result => {
+      reportOwnerChange(result, 'delSuccessMsg')
       getUserList(true)
     })
   });
@@ -893,13 +911,10 @@ function restore(user) {
     ]),
     type: 'warning'
   }).then(() => {
-    userRestore(user.userId, type.value).then(() => {
+    userRestore(user.userId, type.value).then(result => {
       user.isDel = 0
-      ElMessage({
-        message: t('restoreSuccessMsg'),
-        type: "success",
-        plain: true
-      })
+      reportOwnerChange(result, 'restoreSuccessMsg')
+      getUserList(false)
     })
   });
 }
@@ -910,13 +925,10 @@ function setStatus(user) {
 
 function httpSetStatus(user) {
   let status = user.status ? 0 : 1
-  userSetStatus({status: status, userId: user.userId}).then(() => {
+  userSetStatus({status: status, userId: user.userId}).then(result => {
     user.status = status
-    ElMessage({
-      message: t('saveSuccessMsg'),
-      type: "success",
-      plain: true
-    })
+    reportOwnerChange(result, 'saveSuccessMsg')
+    getUserList(false)
   })
 }
 
@@ -1024,7 +1036,7 @@ function sizeChange(size) {
 }
 
 function getUserList(loading = true) {
-
+  const request = ++listRequest
   tableLoading.value = loading
   const newParams = {...params}
 
@@ -1033,10 +1045,13 @@ function getUserList(loading = true) {
     newParams.isDel = 1
   }
   userList(newParams).then(data => {
+    if (request !== listRequest) return
+    ownerSync.value = data.ownerSync ?? null
     users.value = data.list.map(item => ({...item, checkedClass: ''}))
     total.value = data.total
-    scrollbarRef.value?.setScrollTop(0);
+    if (loading) scrollbarRef.value?.setScrollTop(0);
   }).finally(() => {
+    if (request !== listRequest) return
     tableLoading.value = false
     setTimeout(() => {
       first.value = false
@@ -1083,6 +1098,7 @@ function adjustWidth() {
 }
 </style>
 <style lang="scss" scoped>
+.sync-pending { display: block; margin-top: 4px; color: var(--el-text-color-primary); }
 
 :deep(.el-table .checked-row) {
   background: var(--el-color-warning-light-9);

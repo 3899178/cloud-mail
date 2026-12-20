@@ -159,7 +159,11 @@ const userService = {
 
 
 		const query = orm(c).select({
-			...user,
+			userId: user.userId, email: user.email, type: user.type, status: user.status,
+			createTime: user.createTime, activeTime: user.activeTime,
+			createIp: user.createIp, activeIp: user.activeIp, os: user.os,
+			browser: user.browser, device: user.device, sort: user.sort,
+			sendCount: user.sendCount, regKeyId: user.regKeyId, isDel: user.isDel,
 			username: oauth.username,
 			trustLevel: oauth.trustLevel,
 			avatar: oauth.avatar,
@@ -275,7 +279,11 @@ const userService = {
 
 	async setStatus(c, params) {
 
-		const { status, userId } = params;
+		const userId = Number(params.userId);
+		const status = params.status === '0' || params.status === '1' ? Number(params.status) : params.status;
+		if (!Number.isSafeInteger(userId) || userId < 1 || ![userConst.status.NORMAL, userConst.status.BAN].includes(status)) {
+			throw new BizError('INVALID_INPUT', 400);
+		}
 
 		await orm(c)
 			.update(user)

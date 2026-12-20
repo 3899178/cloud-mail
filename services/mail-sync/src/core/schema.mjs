@@ -1,4 +1,7 @@
 export const schema = `
+CREATE TABLE IF NOT EXISTS owner_state (
+  owner_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, suspended INTEGER NOT NULL CHECK(suspended IN (0,1))
+) STRICT;
 CREATE TABLE IF NOT EXISTS accounts (
   owner_id TEXT NOT NULL, id TEXT NOT NULL, provider TEXT NOT NULL, address TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending', error_code TEXT, created_at INTEGER NOT NULL,

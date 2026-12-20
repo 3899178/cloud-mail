@@ -86,7 +86,7 @@ export async function syncRequest(c, {
       ...headers
     },
     body: ['GET', 'HEAD'].includes(method) ? undefined : body,
-    signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(timeoutMs)])
+    signal: c.req ? AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
   });
   let response;
   try {
