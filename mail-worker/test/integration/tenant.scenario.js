@@ -102,6 +102,22 @@ it('joins invitation and cookie login to a real sync service for five isolated t
   }
 
   const [one, two] = sessions;
+  const prefs = '/external/accounts/shared-account/preferences';
+  const changes = { alias:'收件提醒', group:'校园', pinned:true, revision:0 };
+  const writePrefs = (headers, body=changes, path=prefs) => request(path, { method:'PUT', headers, body });
+  expect((await writePrefs({...one.headers, 'X-CSRF-Token':two.headers['X-CSRF-Token']})).status).toBe(403);
+  expect((await writePrefs(two.headers, changes, '/external/accounts/tenant-' + one.id + '-account-2/preferences')).status).toBe(404);
+  expect((await writePrefs(one.headers, { ...changes, ownerId:two.id })).status).toBe(400);
+  const updated = await writePrefs(one.headers);
+  expect(updated.status).toBe(200);
+  expect((await updated.json()).data.preferences).toEqual({ ...changes, revision:1 });
+  expect((await writePrefs(one.headers)).status).toBe(409);
+  for (const { id, headers } of sessions) {
+    const list = (await (await request('/external/accounts', { headers })).json()).data.accounts;
+    const shared = list.find(a=>a.id==='shared-account');
+    expect(shared.preferences.alias).toBe(id===one.id ? changes.alias : '');
+    expect(shared.address).toBe('tenant-' + id + '-1@example.test');
+  }
   // This pre-seeded account has no credentials. It exercises durable failed
   // operations without contacting a mail provider or sending a real email.
   const attempt = {source:'external', accountId:'shared-account', requestId:'same-attempt', kind:'send',

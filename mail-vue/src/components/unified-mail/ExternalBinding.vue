@@ -34,15 +34,25 @@
       <div class="actions"><button type="submit" :disabled="busy">{{busy?'处理中…':challenge?'继续验证':form.authType==='oauth'?'保存并前往官方授权':'保存并验证连接'}}</button><button type="button" @click="close">关闭并清除输入</button></div>
     </form>
     <div v-if="store.accounts.length" class="health-tools">
-      <input type="search" aria-label="筛选账号" v-model="query" placeholder="搜索邮箱或服务商" />
-      <button :aria-pressed="!onlyIssues" @click="onlyIssues=false;query=''">全部 {{store.accounts.length}}</button>
+      <input type="search" aria-label="筛选账号" v-model="query" placeholder="搜索邮箱、服务商、备注或分组" />
+      <select v-if="groups.length" v-model="group" aria-label="按分组筛选账号">
+        <option :value="null">全部分组</option>
+        <option v-for="name in groups" :key="name" :value="name">{{name}}</option>
+        <option value="">未分组</option>
+      </select>
+      <button :aria-pressed="!onlyIssues && !query && group===null" @click="reset()">全部 {{store.accounts.length}}</button>
       <button :aria-pressed="onlyIssues" :disabled="!!store.accountsError" @click="onlyIssues=true">需要处理 {{store.accountsError?'—':issues}}</button>
     </div>
     <p v-if="store.accounts.length && !rows.length">没有符合条件的账号</p>
     <div class="health-list">
       <article v-for="account in rows" :key="account.id" class="bound-account" :style="{'--identity':accountColor(account.id)}">
         <button class="summary" :aria-expanded="selected===account.id" @click="selected=selected===account.id?null:account.id;removing=null">
-          <strong>{{account.address}} <small>{{account.provider}}</small></strong>
+          <strong class="account-title">
+            <span v-if="account.preferences?.pinned" class="pin">置顶</span>
+            <span v-if="account.preferences?.alias">{{account.preferences.alias}} · </span>
+            {{account.address}} <small>{{account.provider}}</small>
+            <span class="group" v-if="account.preferences?.group">{{account.preferences.group}}</span>
+          </strong>
           <span :class="{attention:!store.accountsError && needsAttention(account,store.accountsObservedAt)}">{{store.accountsError?'状态待刷新':(needsAttention(account,store.accountsObservedAt)?'⚠ ':'')+accountStatus(account,store.accountsObservedAt)}}</span>
           <span :title="absolute(account.health?.lastSuccessAt)">完整同步 · {{lastSuccess(account,store.accountsObservedAt)}}</span>
           <span>{{selected===account.id?'收起 ↑':'诊断 ↓'}}</span>
@@ -54,12 +64,15 @@
           <p v-if="account.health?.nextRetryAt">最早自动重试时间 {{absolute(account.health.nextRetryAt)}}</p>
           <p v-if="account.health?.lastFailureAt">上次失败 {{absolute(account.health.lastFailureAt)}} · 连续失败 {{account.health.failureCount}} 次</p>
           <div class="actions">
+            <button v-if="account.preferences" :data-organize="account.id" :disabled="locked(account)" @click="organize(account,$event)">备注与分组</button>
             <button :disabled="locked(account) || account.status==='paused'" :data-reauth="account.id" @click="begin(account)">重新授权 / 更新凭据</button>
             <button :disabled="locked(account) || account.status==='needs-auth'" @click="act(account,account.status==='paused'?'resume':'connect')">{{account.status==='paused'?'恢复并验证':account.health?.pendingMessageCount?'重试收录超限邮件':'连接 / 重试同步'}}</button>
             <button :disabled="locked(account) || account.status==='paused'" @click="act(account,'pause')">暂停</button>
             <button :disabled="locked(account)" @click="removing=account.id">解绑</button>
             <span v-if="removing===account.id">保留源邮箱邮件，删除本站副本及凭据。<button :disabled="locked(account)" @click="act(account,'delete')">确认解绑</button><button @click="removing=null">取消</button></span>
           </div>
+          <AccountPreferences v-if="account.preferences && organizing===account.id" :account="account" :groups="groups"
+            :offline="!!store.accountsError" @done="finishOrganizing(account,$event)" />
           <p v-if="!store.accountsError && results.get(account.id)" role="status">最近操作 · {{results.get(account.id)}}</p>
         </div>
       </article>
@@ -67,7 +80,9 @@
   </section>
 </template>
 <script setup>
-import { computed, nextTick, reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { nextTick, reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import AccountPreferences from './AccountPreferences.vue'
+import { useMailboxFilters } from './mailboxFilters.js'
 import { useRoute, useRouter } from 'vue-router'
 import { useUnifiedStore } from '@/store/unified.js'
 import { useUserStore } from '@/store/user.js'
@@ -78,15 +93,34 @@ const store=useUnifiedStore()
 const owner=useUserStore()
 const opened=ref(false), editing=ref(null), challenge=ref(null), busy=ref(false), error=ref(''), notice=ref(''), removing=ref(null)
 const route=useRoute(), router=useRouter()
-const query=ref(''), onlyIssues=ref(route.query.health==='attention'), selected=ref(null), bindingForm=ref(null)
+const selected=ref(null), bindingForm=ref(null), organizing=ref(null)
+const {query,group,groups,onlyIssues,issues,rows,reset}=useMailboxFilters(store,route.query.health==='attention',selected)
 const working=reactive(new Set()), results=reactive(new Map())
-const locked=a=>!!store.accountsError || working.has(a.id) || editing.value?.id===a.id
+const locked=a=>!!store.accountsError || working.has(a.id) || editing.value?.id===a.id || organizing.value===a.id
 const absolute=at=>at?new Date(at).toLocaleString('zh-CN',{timeZoneName:'short'}):'暂无记录'
-const issues=computed(()=>store.accounts.filter(a=>needsAttention(a,store.accountsObservedAt)).length)
-const rows=computed(()=>store.accounts.filter(a=>
-  (!onlyIssues.value || store.accountsError || needsAttention(a,store.accountsObservedAt) || selected.value===a.id) &&
-  (a.address+' '+a.provider).toLowerCase().includes(query.value.trim().toLowerCase())))
-watch(()=>route.query.health,value=>{onlyIssues.value=value==='attention';query.value=''})
+let organizeTrigger
+function organize(account,event){
+  if(locked(account))return
+  organizeTrigger=event.currentTarget
+  removing.value=null
+  organizing.value=account.id
+  results.delete(account.id)
+}
+function finishOrganizing(account,saved){
+  organizing.value=null
+  if(saved){
+    if(!rows.value.some(a=>a.id===account.id)){query.value='';group.value=null}
+    results.set(account.id,'已保存个人设置')
+  }
+  const trigger=organizeTrigger
+  organizeTrigger=null
+  nextTick(()=>trigger?.focus())
+}
+watch(selected,()=>{organizing.value=null;organizeTrigger=null})
+watch(rows,list=>{
+  if(selected.value && !list.some(a=>a.id===selected.value)){selected.value=null;removing.value=null}
+})
+watch(()=>route.query.health,value=>reset(value==='attention'))
 watch(onlyIssues,()=>{selected.value=null;removing.value=null})
 const providers=[['gmail','Gmail'],['qq','QQ'],['outlook','Outlook'],['proton','Proton'],['icloud','iCloud'],['163','163'],['126','126'],['yeah','yeah'],['school','学校邮箱'],['imap','其他 IMAP']]
 const defaults=()=>({provider:'gmail',address:'',authType:'oauth',password:'',mailboxPassword:'',code:'',user:'',manual:false,imapHost:'',imapPort:993,smtpHost:'',smtpPort:465,smtpTLS:'implicit'})
@@ -109,7 +143,7 @@ function begin(account){
   nextTick(()=>bindingForm.value?.scrollIntoView?.({block:'nearest'}))
   close();error.value='';notice.value='';opened.value=true;if(account){editing.value=account;form.provider=account.provider;form.address=account.address;changeProvider()}}
 watch(()=>owner.user.email,()=>{
-  query.value='';onlyIssues.value=false;selected.value=null;working.clear();results.clear()
+  reset();selected.value=null;organizing.value=null;working.clear();results.clear()
   close();error.value='';notice.value='';removing.value=null},{flush:'sync'})
 function credentials(){
   if(form.authType==='oauth')return {authType:'oauth'}
@@ -219,6 +253,10 @@ defineExpose({begin})
 <style scoped>
 .external-binding{min-width:0}.section-heading,.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.section-heading h2{font-size:18px;margin-right:4px}.bound-account{border:1px solid var(--el-border-color);padding:12px;border-radius:8px;display:grid;gap:8px;margin:10px 0;overflow-wrap:anywhere}.hint{font-size:13px;color:var(--el-text-color-secondary);line-height:1.6}.binding-form{display:grid;gap:14px;border:1px solid var(--el-border-color);border-radius:8px;padding:16px}.binding-form label{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.binding-form input:not([type=checkbox]),select{flex:1;min-width:100px;max-width:100%;padding:8px;background:var(--el-bg-color);color:var(--el-text-color-primary);border:1px solid var(--el-border-color);border-radius:5px}fieldset{display:grid;gap:10px;min-width:0}button{padding:7px 10px;cursor:pointer;background:var(--el-fill-color-light);color:var(--el-text-color-primary);border:1px solid var(--el-border-color);border-radius:5px}button:disabled{opacity:.5;cursor:wait}[role=alert]{color:var(--el-color-danger)}
 .health-tools{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+.health-tools select{flex:0 1 auto;max-width:15em;color:inherit}
+.account-title{min-width:0;overflow-wrap:anywhere;line-height:1.65}
+.account-title .group,.account-title .pin{display:inline-block;font-weight:500;font-size:12px;border-radius:4px;padding:0 5px;background:var(--el-fill-color);color:var(--el-text-color-regular)}
+.account-title .pin{background:var(--el-color-primary-light-9);color:var(--el-color-primary);margin-right:5px}
 .health-tools input{min-width:140px;flex:1;padding:8px 12px;border:1px solid var(--el-border-color);border-radius:6px;color:inherit;background:var(--el-bg-color)}
 .health-tools button[aria-pressed=true]{color:var(--el-color-primary);background:var(--el-color-primary-light-9)}
 .health-list{max-height:58vh;overflow:auto}

@@ -7,6 +7,13 @@ CREATE TABLE IF NOT EXISTS accounts (
   status TEXT NOT NULL DEFAULT 'pending', error_code TEXT, created_at INTEGER NOT NULL,
   PRIMARY KEY(owner_id,id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS external_account_preferences (
+  owner_id TEXT NOT NULL, account_id TEXT NOT NULL,
+  alias TEXT NOT NULL, group_name TEXT NOT NULL,
+  pinned INTEGER NOT NULL CHECK(pinned IN (0,1)), revision INTEGER NOT NULL CHECK(revision>0),
+  PRIMARY KEY(owner_id,account_id),
+  FOREIGN KEY(owner_id,account_id) REFERENCES accounts(owner_id,id) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE IF NOT EXISTS sync_health (
   owner_id TEXT NOT NULL, account_id TEXT NOT NULL, attempted INTEGER NOT NULL,
   succeeded INTEGER, failed INTEGER, retry_at INTEGER, failures INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL,

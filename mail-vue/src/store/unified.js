@@ -37,9 +37,29 @@ export const useUnifiedStore = defineStore('unified', {
         if(!Array.isArray(data.accounts))throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
         this.accountsReceivedAt=Date.now()
         this.accountsObservedAt=Number.isSafeInteger(data.observedAt) && data.observedAt>0 ? data.observedAt : null
-        this.accounts=data.accounts; this.accountsError=''
+        // A poll started before a save can finish after it. Keep the newer
+        // preference revision while accepting current sync status and removals.
+        const previous=new Map(this.accounts.map(a=>[a.id,a.preferences]))
+        this.accounts=data.accounts.map(a=>{
+          const saved=previous.get(a.id)
+          return saved && a.preferences && saved.revision>a.preferences.revision ? {...a,preferences:saved} : a
+        })
+        this.accountsError=''
       } catch(e) { if(lease.current() && generation===this.accountGeneration && !quiet(e)) this.accountsError=codeOf(e) }
       finally { if(lease.current() && generation===this.accountGeneration)this.accountsLoading=false }
+    },
+    async savePreferences(id,body) {
+      const lease=session.lease()
+      const result=await request('/external/accounts/'+encodeURIComponent(id)+'/preferences',{
+        method:'PUT',body,signal:lease.signal
+      })
+      lease.assertCurrent()
+      const account=this.accounts.find(a=>a.id===id)
+      if(!account?.preferences || result?.preferences?.revision!==body.revision+1)
+        throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
+      if(account.preferences.revision>result.preferences.revision)
+        throw Object.assign(new Error(),{code:'CONFLICT'})
+      account.preferences=result.preferences
     },
     async load({append=false,refresh=false}={}) {
       if(append && (this.loading || !this.nextCursor || this.resetRequired))return

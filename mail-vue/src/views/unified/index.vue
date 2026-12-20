@@ -26,7 +26,7 @@
         <button v-for="message in store.items" :key="message.ref" :data-message-ref="message.ref" class="message-row" :class="{unread:message.unread,selected:store.detail?.ref===message.ref}" @click="openMessage($event,message.ref)">
           <span class="row-top"><strong :title="message.from">{{message.from || '未知发件人'}}</strong><time :title="date(message.receivedAt)">{{compactDate(message.receivedAt)}}</time></span>
           <span class="subject">{{message.subject || '（无主题）'}}</span>
-          <small class="row-origin" :style="{borderLeft:'3px solid '+accountColor(message.accountId),paddingLeft:'6px'}">{{message.source==='cloud-mail'?'Cloud Mail':sourceAccount(message)?.provider || '外部'}} · {{sourceAccount(message)?.address || (message.source==='cloud-mail'?'本地邮箱':'外部邮箱')}} · {{folderName(message.folder)}}</small>
+          <small class="row-origin" :style="{borderLeft:'3px solid '+accountColor(message.accountId),paddingLeft:'6px'}">{{message.source==='cloud-mail'?'Cloud Mail':sourceAccount(message)?.provider || '外部'}} · <span v-if="message.source==='external' && sourceAccount(message)?.preferences?.alias">{{sourceAccount(message).preferences.alias}} · </span>{{sourceAccount(message)?.address || (message.source==='cloud-mail'?'本地邮箱':'外部邮箱')}} · {{folderName(message.folder)}}</small>
           <small class="row-state" v-if="message.source==='external'">{{store.accountsError || !sourceAccount(message)?'状态待刷新':accountStatus(sourceAccount(message),store.accountsObservedAt)}}</small>
         </button>
         <button v-if="store.nextCursor && !store.resetRequired" class="load-more" :disabled="store.loading" @click="store.load({append:true})">读取更多</button>

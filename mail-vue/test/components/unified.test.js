@@ -34,6 +34,121 @@ const message = (ref, source='external') => ({ref,source,accountId:'1',receivedA
 const page = items => ({items,nextCursor:null,incomplete:false,resetRequired:false,sources:{local:'ready',external:'ready'}})
 const account = {id:'1',provider:'qq',address:'qq@test',status:'needs-auth',errorCode:'AUTH_REQUIRED'}
 
+describe('private mailbox organization',()=>{
+  const empty={alias:'',group:'',pinned:false,revision:0}
+  const campus={alias:'教务通知',group:'校园',pinned:true,revision:1}
+  const original={...account,preferences:empty}
+  const active={...original,status:'active',errorCode:null}
+  async function edit(){
+    api.request.mockResolvedValue({accounts:[original]})
+    const w=render(Binding);await flushPromises()
+    await w.get('.summary').trigger('click')
+    await w.get('[data-organize="1"]').trigger('click')
+    return w
+  }
+  it('pins within the filtered list, searches remarks and groups, and preserves the actual mailbox',async()=>{
+    const accounts=Array.from({length:50},(_,i)=>({...active,id:String(i),address:'long-address-'+i+'@example.test'}))
+    accounts[49]={...accounts[49],status:'needs-auth',preferences:campus}
+    accounts[48]={...accounts[48],preferences:{...campus,alias:'借书',pinned:false}}
+    api.request.mockResolvedValue({accounts})
+    const w=render(Sidebar);await flushPromises()
+    const rows=()=>w.findAll('.external-account')
+    expect(rows()).toHaveLength(50)
+    expect(rows()[0].text()).toContain('置顶')
+    expect(rows()[0].text()).toContain(accounts[49].address)
+    await w.get('.filter select').setValue('校园')
+    expect(rows()).toHaveLength(2)
+    await w.get('.filter input').setValue('借书')
+    expect(rows()[0].text()).toContain(accounts[48].address)
+    expect(w.get('.filter button').text()).toContain('需处理 0')
+    await w.get('.filter input').setValue('')
+    expect(w.get('.filter button').text()).toContain('需处理 1')
+    await w.get('.filter button').trigger('click')
+    expect(rows()).toHaveLength(1)
+    await rows()[0].trigger('click')
+    expect(useUnifiedStore().selection).toEqual({source:'external',accountId:'49'})
+    await w.get('.filter button').trigger('click')
+    await w.get('.filter select').setValue('')
+    expect(rows()).toHaveLength(48)
+    await w.get('.filter select').findAll('option')[0].setSelected()
+    expect(rows()).toHaveLength(50)
+  })
+  it('never changes the selected sender when pinning or renaming other mailboxes',async()=>{
+    const w=render(Composer), store=useUnifiedStore()
+    store.accounts=[active,{...active,id:'2',address:'second@example.test',preferences:empty}]
+    store.select('external',active.id)
+    w.vm.open();await flushPromises()
+    store.accounts[1].preferences=campus
+    await flushPromises()
+    expect(w.findAll('select option')[1].text()).toContain('second@example.test · 教务通知')
+    expect(w.get('select').element.value).toBe(active.id)
+    expect(w.get('.review').text()).toContain(active.address)
+    expect(w.get('.review').text()).not.toContain(campus.alias)
+  })
+  it('saves only display fields once and does not let a stale poll undo the result',async()=>{
+    const w=await edit(), s=useUnifiedStore()
+    const [alias,group,pin]=w.findAll('.preferences input')
+    await alias.setValue(campus.alias);await group.setValue(campus.group);await pin.setValue(true)
+    let complete
+    api.request.mockImplementationOnce(()=>new Promise(resolve=>{complete=resolve}))
+    await w.get('.preferences').trigger('submit')
+    await w.get('.preferences').trigger('submit')
+    expect(api.request.mock.calls.filter(([path])=>path.endsWith('/preferences'))).toHaveLength(1)
+    expect(api.request).toHaveBeenCalledWith('/external/accounts/1/preferences',
+      expect.objectContaining({method:'PUT',body:{...campus,revision:0}}))
+    complete({preferences:campus});await flushPromises()
+    expect(w.get('.summary').text()).toContain('教务通知')
+    expect(w.get('.summary').text()).toContain(account.address)
+    api.request.mockResolvedValue({accounts:[{...active,preferences:empty}]})
+    await s.loadAccounts()
+    expect(s.accounts[0].preferences).toEqual(campus)
+    expect(s.accounts[0].status).toBe('active')
+    expect(w.find('.preferences').exists()).toBe(false)
+    expect(w.text()).toContain('已保存个人设置')
+    expect(s.selection.source).toBe('all')
+  })
+  it('keeps the typed note while polling, reports a conflict and explicitly reloads newer values',async()=>{
+    const w=await edit()
+    await w.get('.preferences input').setValue('待处理')
+    api.request.mockResolvedValue({accounts:[{...original,preferences:campus}]})
+    await useUnifiedStore().loadAccounts()
+    expect(w.get('.preferences input').element.value).toBe('待处理')
+    api.request.mockRejectedValueOnce({code:'CONFLICT'})
+    await w.get('.preferences').trigger('submit');await flushPromises()
+    expect(w.get('.preferences [role=alert]').text()).toContain('其他窗口')
+    await w.get('.preferences button').trigger('click');await flushPromises()
+    expect(w.get('.preferences input').element.value).toBe(campus.alias)
+    await w.get('.preferences input').setValue('长'.repeat(41))
+    await w.get('.preferences').trigger('submit')
+    expect(w.get('.preferences [role=alert]').text()).toContain('40 字')
+    await w.get('.preferences').trigger('keydown.esc')
+    expect(w.find('.preferences').exists()).toBe(false)
+  })
+  it('cannot publish an old save into a new session with the same account ID',async()=>{
+    const w=await edit(), s=useUnifiedStore()
+    let finish
+    api.request.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await w.get('.preferences').trigger('submit')
+    session.advance();s.$reset();owner.store.user.email='different@example.test'
+    s.accounts=[{...active,address:'another@example.test',preferences:{...empty}}]
+    finish({preferences:campus});await flushPromises()
+    expect(w.find('.preferences').exists()).toBe(false)
+    expect(w.text()).not.toContain('教务通知')
+    expect(s.accounts[0].preferences).toEqual(empty)
+  })
+  it('hides writes on older servers and preserves source identity when aliases are displayed',async()=>{
+    api.request.mockResolvedValue({accounts:[account]})
+    const w=render(Binding);await flushPromises()
+    expect(w.find('[data-organize]').exists()).toBe(false)
+    api.request.mockResolvedValue(page([message('example')]))
+    const inbox=render(Unified);await flushPromises()
+    useUnifiedStore().accounts=[{...original,preferences:campus}]
+    await flushPromises()
+    expect(inbox.get('.row-origin').text()).toContain(campus.alias)
+    expect(inbox.get('.row-origin').text()).toContain(original.address)
+  })
+})
+
 describe('server-backed unified search',()=>{
   function storeOnly(){setActivePinia(createPinia());session.advance();session.authenticated=true;return useUnifiedStore()}
   it('combines unread with search and never shows old-server results as filtered',async()=>{

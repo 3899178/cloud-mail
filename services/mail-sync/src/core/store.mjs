@@ -5,15 +5,19 @@ import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { decodeCursor, decodeSourceRef, encodeCursor, encodeSourceRef, fail, identifier } from '../../../../shared/unified-mail/index.mjs';
 import { createVault } from './crypto.mjs';
 import { schema } from './schema.mjs';
-import { choice, errorCode, integer, text } from './validation.mjs';
+import { choice, errorCode, integer, text, mailboxPreferences } from './validation.mjs';
 import { createAttachments } from './attachments.mjs';
 import { createReconciliation } from './reconciliation.mjs';
 import { parseReadState, parseMailSearch, mailSearchPredicate } from '../../../../shared/unified-mail/search.mjs';
 
 const accountQuery = `SELECT a.*, h.attempted,h.retry_at,h.succeeded,h.failed,h.failures,h.phase,
+  p.alias,p.group_name,p.pinned,p.revision,
   (SELECT count(*) FROM oversized_messages o WHERE o.owner_id=a.owner_id AND o.account_id=a.id) AS pending
-  FROM accounts a LEFT JOIN sync_health h ON h.owner_id=a.owner_id AND h.account_id=a.id`;
+  FROM accounts a LEFT JOIN sync_health h ON h.owner_id=a.owner_id AND h.account_id=a.id
+  LEFT JOIN external_account_preferences p ON p.owner_id=a.owner_id AND p.account_id=a.id`;
+const preferencesDto = r => ({ alias:r.alias ?? '', group:r.group_name ?? '', pinned:r.pinned === 1, revision:r.revision ?? 0 });
 const accountDto = r => ({ id: r.id, provider: r.provider, address: r.address, status: r.status, errorCode: r.error_code, createdAt: r.created_at,
+  preferences: preferencesDto(r),
   ...(r.attempted == null ? {} : { health: {
     lastAttemptAt: r.attempted, nextRetryAt: r.status === 'error' ? r.retry_at : null, lastSuccessAt: r.succeeded, lastFailureAt: r.failed,
     failureCount: r.failures, phase: r.phase, pendingMessageCount: r.pending,
@@ -104,6 +108,18 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now }) {
     },
     get(who, id) { return accountDto(accountRow(who, id)); },
     list(who) { owner(who); return all(accountQuery + ' WHERE a.owner_id=? ORDER BY a.created_at,a.id', who).map(accountDto); },
+    savePreferences(who, id, input) {
+      const { alias, group, pinned, revision } = mailboxPreferences(input);
+      return transaction(() => {
+        const row = accountRow(who, id);
+        if ((row.revision ?? 0) !== revision) fail('CONFLICT');
+        run(`INSERT INTO external_account_preferences(owner_id,account_id,alias,group_name,pinned,revision)
+          VALUES(?,?,?,?,?,?) ON CONFLICT(owner_id,account_id) DO UPDATE SET
+          alias=excluded.alias,group_name=excluded.group_name,pinned=excluded.pinned,revision=excluded.revision`,
+          who, id, alias, group, Number(pinned), revision + 1);
+        return { alias, group, pinned, revision:revision + 1 };
+      });
+    },
     beginSync(who, id) {
       return transaction(() => {
         accounts.setStatus(who, id, 'connecting');

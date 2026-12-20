@@ -9,6 +9,7 @@ app.get(base + '/:id/requests/:requestId', c => proxyJson(c,
   '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/requests/' + encodeURIComponent(c.req.param('requestId'))));
 app.delete(base + '/:id', c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id'))));
 app.put(base + '/:id/credentials', c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/credentials'));
+app.put(base + '/:id/preferences', c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/preferences'));
 for (const action of ['connect', 'pause', 'resume', 'oauth/start', 'proton/start', 'proton/complete']) app.post(base + '/:id/' + action, c => proxyJson(c, '/v1/accounts/' + encodeURIComponent(c.req.param('id')) + '/' + action));
 for (const [name, provider] of [['google', 'gmail'], ['microsoft', 'outlook']]) app.get('/external/oauth/' + name + '/callback', async c => {
   const state = c.req.query('state'),

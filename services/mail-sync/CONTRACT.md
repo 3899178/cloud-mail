@@ -191,6 +191,7 @@ All request JSON is parsed from the exact already-verified bounded body; existin
 | --- | --- | --- |
 | POST `/v1/accounts` | `{provider,address,credentials?}` | 201 `{account}` pending |
 | PUT `/v1/accounts/:id/credentials` | `{authType?:'password'|'oauth',user?,password?,config?}` | Verified password replacement returns `{account}` pending. Legacy OAuth intent returns the existing account unchanged. |
+| PUT `/v1/accounts/:id/preferences` | `{alias,group,pinned,revision}` | `{preferences}` with incremented revision. Stale edits return `CONFLICT`. |
 | POST `/v1/accounts/:id/connect` | empty body allowed | `{account}` observed sync status |
 | POST `/v1/accounts/:id/pause` | empty body allowed | `{account}` paused; abort/wait work, close session |
 | POST `/v1/accounts/:id/resume` | empty body allowed | `{account}` observed sync status |
@@ -273,6 +274,7 @@ New session/external/unified failures use non-2xx HTTP plus `{code:<HTTP status>
 | GET/POST `/api/external/accounts` | `/v1/accounts`; `{accounts}` / `{account}` |
 | GET/DELETE `/api/external/accounts/:id` | same owned `/v1/accounts/:id`; `{account}` / `{removed:true}` |
 | PUT `/api/external/accounts/:id/credentials` | same suffix; write-only credentials, `{account}` |
+| PUT `/api/external/accounts/:id/preferences` | same suffix, authenticated owner and normal write protections, `{preferences}` |
 | POST `/api/external/accounts/:id/{connect,pause,resume}` | same suffix; observed `{account}` |
 | POST `/api/external/accounts/:id/oauth/start` | same suffix; `{authorizationUrl,expiresIn}` |
 | POST `/api/external/accounts/:id/proton/{start,complete}` | same suffix; Task 3 challenge DTOs |
@@ -340,6 +342,12 @@ Registry idle session retention is bounded to two (active admitted leases are ne
 Nonstreaming gateway requests authenticate their signed envelope before reading the body. Authenticated network reads use a separate queue (two active, fifty queued) with a fifteen-second monotonic budget including queue time and a 64KiB body cap; timeout/abort reports BUSY. They cannot occupy the single MIME parsing slot. The body digest and durable nonce must still validate before any route runs, and assertion expiry is rechecked after body reading. Streaming upload bodies retain their existing capability/size/lifetime controls.
 
 Fixture evidence does not establish production readiness. Live Proton More/IDs[]/expiry semantics, real IMAP capability behavior, unsupported-server traffic, rate limits and cancellation across the actual Unix helper process remain Task7b/8 gates. The combined Linux Node+Go+supervisor 320MiB cgroup, realistic attachments/bursts and other-app health gates remain mandatory. Windows Node-only RSS is diagnostic only.
+
+## External mailbox organization
+
+Each account includes optional `preferences` for display only. Older servers omit this field and the UI hides editing. The default is `{alias:'',group:'',pinned:false,revision:0}`. Labels are trimmed and NFC-normalized, up to 40 Unicode code points for an alias and 24 for a group. Empty strings clear the label. Control characters, unpaired surrogates, explicit direction controls, line separators, unknown fields, and invalid revisions are rejected.
+
+The authenticated owner and external account ID address one row in `external_account_preferences`, removed by foreign key cascade on unlink. Existing Cloud Mail addresses retain their original local controls. The table is additive at SQLite user version 1. Updates never change provider credentials, outbound identity, delivery order, synchronization state, or the active sender. Pinned accounts appear first within each filtered view. A paused account can be organized without resuming it.
 
 ## Personal web pilot
 

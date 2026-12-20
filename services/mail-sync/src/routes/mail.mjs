@@ -22,6 +22,12 @@ export function mountMailRoutes(app, { store, service, callbackGatewayOwner = 'o
     if (credentials) store.credentials.set(owner(c), account.id, 'protocol', JSON.stringify(credentials));
     return c.json({ account }, 201);
   });
+  app.put('/v1/accounts/:id/preferences', c => {
+    const who = owner(c), id = c.req.param('id');
+    return service.lifecycle.run(who, id, () => c.json({
+      preferences: store.accounts.savePreferences(who, id, json(c)),
+    }), { signal:c.req.raw.signal, allowPaused:true });
+  });
   app.put('/v1/accounts/:id/credentials', async c => {
     const account = store.accounts.get(owner(c), c.req.param('id')); const value = protocol(account.provider, account.address, json(c));
     // Legacy browsers send a preliminary OAuth PUT. Keep the existing
