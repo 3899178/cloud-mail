@@ -4,6 +4,37 @@ import { request } from '@/request/unified.js'
 import { parseMailSearch } from '../../../shared/unified-mail/search.mjs'
 const codeOf = e => e?.response?.data?.error?.code || e?.error?.code || e?.code || 'REQUEST_FAILED'
 const quiet = e => ['STALE_SESSION','ERR_CANCELED','AbortError'].includes(codeOf(e))
+// Keep request handles outside Pinia state, separate from send and download leases.
+const accountPolls = new WeakMap()
+const accountPollTimeout = 15000
+const inboxReads = new WeakMap()
+const detailReads = new WeakMap()
+const pageTimeout = 20000
+
+// Each page gets its own deadline. A deep refresh can legitimately take
+// longer than one page, but a single stuck request must not stop polling.
+async function readInbox(path, query, signal) {
+  const controller=new AbortController()
+  const combined=AbortSignal.any([signal,controller.signal])
+  combined.throwIfAborted()
+  const deadline=Date.now()+pageTimeout
+  const timeout=Object.assign(new Error('LIST_TIMEOUT'),{code:'LIST_TIMEOUT'})
+  const timer=setTimeout(()=>controller.abort(timeout),pageTimeout)
+  let cancel
+  const cancelled=new Promise((_,reject)=>{
+    cancel=()=>reject(combined.reason)
+    combined.addEventListener('abort',cancel,{once:true})
+  })
+  try {
+    const data=await Promise.race([cancelled,request(path,{query,signal:combined})])
+    combined.throwIfAborted()
+    if(Date.now()>=deadline)throw timeout
+    return data
+  } finally {
+    clearTimeout(timer)
+    combined.removeEventListener('abort',cancel)
+  }
+}
 const terminal = operation => ['succeeded','failed'].includes(operation?.state)
 const desktopFeatures = features => ({
   unreadFilter: features?.unreadFilter === true,
@@ -28,10 +59,23 @@ export const useUnifiedStore = defineStore('unified', {
       this.clearMessages()
       this.selection={source,accountId}
     },
+    stopDetailRead() {
+      this.detailGeneration++
+      this.openingAccountId=null
+      detailReads.get(this)?.abort()
+      detailReads.delete(this)
+    },
+    stopInboxRead() {
+      this.listGeneration++
+      inboxReads.get(this)?.abort()
+      inboxReads.delete(this)
+      this.loading=false
+      this.listChanges=[]
+    },
     clearMessages() {
       this.readingPosition=null
       this.openingAccountId=null
-      this.listGeneration++; this.detailGeneration++; this.operationGeneration++
+      this.stopInboxRead(); this.stopDetailRead(); this.operationGeneration++
       this.items=[]; this.rangeEnd=null; this.listChanges=[]; this.detail=null; this.nextCursor=null
       this.error=''; this.detailError=''; this.operation=null; this.operationError=''; this.loading=false
       this.incomplete=false; this.resetRequired=false; this.sources={}
@@ -46,9 +90,7 @@ export const useUnifiedStore = defineStore('unified', {
       }
       if(this.selection.source!=='all')return
       const belongs=row=>row?.source==='external' && row.accountId===id
-      this.listGeneration++
-      this.loading=false
-      this.listChanges=[]
+      this.stopInboxRead()
       this.items=this.items.filter(row=>!belongs(row))
       if(this.readingPosition?.targetId===id)this.readingPosition.targetId=null
       if(belongs(this.detail)){
@@ -57,17 +99,32 @@ export const useUnifiedStore = defineStore('unified', {
         this.detailError=''; this.operationError=''
         this.readingPosition=null
       }
-      if(this.openingAccountId===id){
-        this.detailGeneration++
-        this.openingAccountId=null
-      }
+      if(this.openingAccountId===id)this.stopDetailRead()
+    },
+    invalidateAccounts(reason='OFFLINE') {
+      this.accountGeneration++
+      this.accountsError=reason
+      this.accountsLoading=false
+      accountPolls.get(this)?.abort()
+      accountPolls.delete(this)
     },
     async loadAccounts() {
       const lease=session.lease(), generation=++this.accountGeneration
+      accountPolls.get(this)?.abort()
+      const controller=new AbortController()
+      accountPolls.set(this,controller)
+      const signal=AbortSignal.any([lease.signal,controller.signal])
+      const expiresAt=Date.now()+accountPollTimeout
+      const timer=setTimeout(()=>{
+        if(lease.current() && generation===this.accountGeneration)this.invalidateAccounts('STATUS_TIMEOUT')
+      },accountPollTimeout)
+      signal.addEventListener('abort',()=>clearTimeout(timer),{once:true})
       this.accountsLoading=true
       try {
-        const data=await request('/external/accounts',{signal:lease.signal})
+        const data=await request('/external/accounts',{signal})
         lease.assertCurrent(); if(generation!==this.accountGeneration)return
+        // A sleeping tab can dispatch a buffered response before its overdue timer.
+        if(Date.now()>=expiresAt){this.invalidateAccounts('STATUS_TIMEOUT');return}
         if(!Array.isArray(data.accounts))throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
         this.accountsReceivedAt=Date.now()
         this.features=desktopFeatures(data.features)
@@ -83,7 +140,11 @@ export const useUnifiedStore = defineStore('unified', {
         })
         this.accountsError=''
       } catch(e) { if(lease.current() && generation===this.accountGeneration && !quiet(e)) this.accountsError=codeOf(e) }
-      finally { if(lease.current() && generation===this.accountGeneration)this.accountsLoading=false }
+      finally {
+        clearTimeout(timer)
+        if(accountPolls.get(this)===controller)accountPolls.delete(this)
+        if(lease.current() && generation===this.accountGeneration)this.accountsLoading=false
+      }
     },
     async savePreferences(id,body) {
       const lease=session.lease()
@@ -102,6 +163,10 @@ export const useUnifiedStore = defineStore('unified', {
       if(append && (this.loading || !this.nextCursor || this.resetRequired))return
       if(refresh && this.loading)return
       const lease=session.lease(), generation=++this.listGeneration
+      inboxReads.get(this)?.abort()
+      const controller=new AbortController()
+      inboxReads.set(this,controller)
+      const signal=AbortSignal.any([lease.signal,controller.signal])
       const boundary=refresh && !append && !this.incomplete && !this.resetRequired ? this.rangeEnd : null
       const query={source:this.selection.source,limit:50}
       if(this.unreadOnly)query.readState='unread'
@@ -110,7 +175,7 @@ export const useUnifiedStore = defineStore('unified', {
       this.listChanges=[]; this.loading=true; this.error=''
       try {
         const getPage=async params=>{
-          const result=await request('/unified/messages',{query:params,signal:lease.signal})
+          const result=await readInbox('/unified/messages',params,signal)
           if(params.readState==='unread' && (result.readState!=='unread'||result.items.some(row=>row.unread!==true))) {
             throw Object.assign(new Error(),{code:'FILTER_UNAVAILABLE'})
           }
@@ -169,19 +234,22 @@ export const useUnifiedStore = defineStore('unified', {
           // A confirmed read can remove the selected row while this older page is in flight.
           // Don't immediately replace it with another stale detail snapshot.
           const confirmedRead=this.unreadOnly && this.listChanges.some(change=>change.kind==='read' && change.ref===this.detail.ref)
-          if(!confirmedRead && (!row || this.detailError))await this.revalidateDetail(lease,generation)
+          if(!confirmedRead && (!row || this.detailError))await this.revalidateDetail(lease,generation,signal)
         }
       } catch(e) { if(lease.current() && generation===this.listGeneration && !quiet(e))this.error=codeOf(e) }
-      finally { if(lease.current() && generation===this.listGeneration){this.loading=false;this.listChanges=[]} }
+      finally {
+        if(inboxReads.get(this)===controller)inboxReads.delete(this)
+        if(lease.current() && generation===this.listGeneration){this.loading=false;this.listChanges=[]}
+      }
     },
-    async revalidateDetail(lease,listGeneration) {
+    async revalidateDetail(lease,listGeneration,signal) {
       const ref=this.detail?.ref, generation=this.detailGeneration, operationGeneration=this.operationGeneration
       if(!ref || ['queued','running'].includes(this.operation?.state))return
       const current=()=>lease.current() && listGeneration===this.listGeneration && generation===this.detailGeneration && operationGeneration===this.operationGeneration && this.detail?.ref===ref
       try {
         // A missing first-page row may be older than that page. Confirm against
         // the owned detail endpoint before discarding a retained selection.
-        const data=await request(`/unified/messages/${encodeURIComponent(ref)}`,{signal:lease.signal})
+        const data=await readInbox(`/unified/messages/${encodeURIComponent(ref)}`,undefined,signal)
         lease.assertCurrent();if(!current())return
         if(data.message?.ref!==ref)throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
         this.detail=data.message;this.detailError=''
@@ -199,16 +267,23 @@ export const useUnifiedStore = defineStore('unified', {
       if(row && this.rangeEnd && newer(this.rangeEnd,row)) {
         this.rangeEnd={ref:row.ref,receivedAt:row.receivedAt}
       }
-      const lease=session.lease(), generation=++this.detailGeneration
+      this.stopDetailRead()
+      const lease=session.lease(), generation=this.detailGeneration
+      const controller=new AbortController()
+      detailReads.set(this,controller)
+      const signal=AbortSignal.any([lease.signal,controller.signal])
       this.openingAccountId=row?.source==='external'?row.accountId:null
       this.operationGeneration++; this.operation=null; this.operationError=''; this.detail=null; this.detailError=''
       try {
-        const data=await request(`/unified/messages/${encodeURIComponent(ref)}`,{signal:lease.signal})
+        const data=await readInbox(`/unified/messages/${encodeURIComponent(ref)}`,undefined,signal)
         lease.assertCurrent(); if(generation!==this.detailGeneration)return
         if(data.message?.ref!==ref)throw Object.assign(new Error(),{code:'INVALID_RESPONSE'})
         this.detail=data.message
       } catch(e) { if(lease.current() && generation===this.detailGeneration && !quiet(e))this.detailError=codeOf(e) }
-      finally { if(lease.current() && generation===this.detailGeneration)this.openingAccountId=null }
+      finally {
+        if(detailReads.get(this)===controller)detailReads.delete(this)
+        if(lease.current() && generation===this.detailGeneration)this.openingAccountId=null
+      }
     },
     applyOperation(operation, context) {
       this.operationError=''
