@@ -186,3 +186,58 @@ test('scheduled reconnect admission rechecks eligibility after waiting for a slo
     assert.equal(store.accounts.get(owner, id).status, status);
   }
 });
+
+test('queued polls respect a newer manual failure until the persisted retry deadline', async t => {
+  const { fixture, account, owner } = await import('../core/helpers.mjs');
+  const { createScheduler } = await import('../../src/sync/scheduler.mjs');
+  const { createSyncEngine } = await import('../../src/sync/engine.mjs');
+  const { store, tick, options: { clock } } = await fixture(t);
+  const ids = ['a','b','c','d'];
+  for (const id of ids) {
+    account(store, owner, id);
+    store.accounts.setStatus(owner, id, 'active');
+  }
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const calls = [];
+  const engine = createSyncEngine({ store, registry: {
+    async open({ account: { id } }) {
+      calls.push(id);
+      if (id === 'c') throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      return {
+        folders: async () => [{ id: 'INBOX', kind: 'inbox' }],
+        snapshot: async () => ({ uidValidity: '1', cursor: 'empty', messages: [] }),
+        close: async () => {},
+      };
+    },
+  } });
+  // Hold both scheduler workers after they release their provider slots.
+  const scheduler = createScheduler({ store, clock, engine: {
+    async syncAccount(pair) {
+      const result = await engine.syncAccount(pair);
+      if (pair.accountId === 'a' || pair.accountId === 'b') {
+        entered.resolve();
+        await release.promise;
+      }
+      return result;
+    },
+  } });
+  t.after(async () => { release.resolve(); await scheduler.close(); });
+  const batch = scheduler.tick();
+  await entered.promise;
+  const pair = { ownerId: owner, accountId: 'c' };
+  const failed = await engine.syncAccount(pair);
+  assert.equal(failed.errorCode, 'PROVIDER_TIMEOUT');
+  tick(15000);
+  release.resolve();
+  await batch;
+  assert.deepEqual(calls, ['a','b','c','d']);
+  assert.deepEqual(store.accounts.get(owner, 'c'), failed);
+  assert.equal(store.accounts.get(owner, 'd').health.phase, 'complete');
+  tick(failed.health.nextRetryAt - clock() - 1);
+  await scheduler.tick();
+  assert.equal(calls.filter(id => id === 'c').length, 1);
+  tick(1);
+  await scheduler.tick();
+  assert.equal(calls.filter(id => id === 'c').length, 2);
+  assert.equal((await engine.syncAccount(pair)).health.failureCount, 3);
+});

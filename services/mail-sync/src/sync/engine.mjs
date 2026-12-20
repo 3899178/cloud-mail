@@ -16,7 +16,7 @@ export function createSyncEngine({ store, registry, limits = createWorkLimits(),
     // The reconnect queue can outlive a login. Preserve explicit binding and
     // reauthorization checks while refusing stale background work.
     if (scheduled && !['active', 'connecting', 'error'].includes(account.status)) return account;
-    store.accounts.beginSync(ownerId, accountId);
+    if (!store.accounts.beginSync(ownerId, accountId, { scheduled })) return account;
     let session;
     try {
       signal?.throwIfAborted();

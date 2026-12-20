@@ -143,11 +143,18 @@ export function openStore({ dbPath, dataDir, masterKey, clock = Date.now, diskSp
         return { alias, group, pinned, revision:revision + 1 };
       });
     },
-    beginSync(who, id) {
+    beginSync(who, id, { scheduled = false } = {}) {
       return transaction(() => {
+        // A manual attempt may have failed after this poll was queued.
+        // Check before clearing retry_at or changing the visible phase.
+        if (scheduled) {
+          const row = accountRow(who, id);
+          if (row.status === 'error' && row.retry_at > clock()) return false;
+        }
         accounts.setStatus(who, id, 'connecting');
         run(`INSERT INTO sync_health(owner_id,account_id,attempted,phase) VALUES(?,?,?,'checking')
           ON CONFLICT(owner_id,account_id) DO UPDATE SET attempted=excluded.attempted,phase='checking',retry_at=NULL`, who, id, clock());
+        return true;
       });
     },
     finishSync(who, id, status, code = null) {

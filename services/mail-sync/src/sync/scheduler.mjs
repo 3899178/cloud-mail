@@ -17,7 +17,10 @@ export function createScheduler({ store, engine, clock = Date.now, intervalMs = 
       lastStart.set(k, now);
       due.set(k, now + intervalMs);
       try {
-        await engine.syncAccount({ ownerId: pair.ownerId, accountId: pair.accountId, scheduled: true, signal: abort.signal });
+        const result = await engine.syncAccount({ ownerId: pair.ownerId, accountId: pair.accountId, scheduled: true, signal: abort.signal });
+        // Skipped stale work must not push an existing retry back another interval.
+        const retry = result?.health?.nextRetryAt;
+        if (Number.isFinite(retry) && retry < due.get(k)) due.set(k, retry);
       } catch {
         // Retry in a later fair cycle; never log provider errors.
       } finally {
